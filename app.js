@@ -31,6 +31,7 @@ const ICON = {
   text: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14"/></svg>',
+  google: '<svg viewBox="0 0 24 24" class="g-icon"><path fill="#4285F4" d="M22.6 12.2c0-.8-.1-1.5-.2-2.2H12v4.2h5.9a5 5 0 0 1-2.2 3.3v2.7h3.6c2.1-1.9 3.3-4.8 3.3-8z"/><path fill="#34A853" d="M12 23c3 0 5.5-1 7.3-2.7l-3.6-2.7c-1 .7-2.2 1.1-3.7 1.1-2.9 0-5.3-1.9-6.2-4.5H2.1v2.8A11 11 0 0 0 12 23z"/><path fill="#FBBC05" d="M5.8 14.2a6.6 6.6 0 0 1 0-4.3V7.1H2.1a11 11 0 0 0 0 9.9l3.7-2.8z"/><path fill="#EA4335" d="M12 5.4c1.6 0 3.1.6 4.2 1.6l3.2-3.2A11 11 0 0 0 2.1 7.1l3.7 2.8C6.7 7.3 9.1 5.4 12 5.4z"/></svg>',
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -95,7 +96,33 @@ function loadDB() {
 }
 let db = loadDB();
 
+/* =========================================================
+ * Supabase (로그인하면 DB에 저장, 아니면 이 브라우저에 저장)
+ *  - publishable key는 공개용 값. 실제 보호는 DB의 RLS 정책이 한다.
+ * ======================================================= */
+const SUPABASE_URL = 'https://vksmnhrvzygcdqfzxxnm.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_5QUwckY24z747rD_7Vkybw_BZApfKvo';
+// file:// 에서는 OAuth 리디렉션이 불가능하므로 로그인 기능을 끈다
+const sb = (location.protocol !== 'file:' && window.supabase)
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+    auth: { flowType: 'pkce', detectSessionInUrl: true, persistSession: true },
+  })
+  : null;
+
+let mode = 'local';      // 'local' | 'cloud'
+let session = null;
+const synced = new Map(); // 노래 id -> DB에 마지막으로 저장된 updatedAt
+let saveTimer = null;
+let saveChain = Promise.resolve();
+let syncState = 'idle';   // idle | saving | error
+
 function persist() {
+  if (mode === 'cloud') {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveChain = saveChain.then(cloudSave); }, 300);
+    setSync('saving');
+    return true;
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
     return true;
@@ -103,6 +130,162 @@ function persist() {
     toast('저장 실패: ' + e.message, 'error');
     return false;
   }
+}
+
+const toRow = (s) => ({
+  user_id: session.user.id,
+  id: s.id,
+  title: s.title,
+  artist: s.artist,
+  lyrics: s.lyrics,
+  youtube: s.youtube || '',
+  vocab: s.vocab,
+  created_at: s.createdAt,
+  updated_at: s.updatedAt,
+  deleted_at: s.deletedAt || null,
+});
+
+const fromRow = (r) => normalizeSong({
+  id: r.id, title: r.title, artist: r.artist, lyrics: r.lyrics, youtube: r.youtube, vocab: r.vocab,
+  createdAt: r.created_at, updatedAt: r.updated_at, deletedAt: r.deleted_at,
+});
+
+function dbErrorMessage(error) {
+  if (error.code === '42501') return '이 계정은 DB 사용이 허용되지 않았어요. SQL의 이메일 조건을 확인해 주세요.';
+  if (error.code === '42P01' || error.code === 'PGRST205') return 'songs 테이블이 없어요. SQL을 먼저 실행해 주세요.';
+  return error.message || String(error);
+}
+
+/** 바뀐 노래(updatedAt이 DB와 다른 것)만 모아서 upsert. 실패하면 다음 저장 때 다시 시도. */
+async function cloudSave() {
+  if (mode !== 'cloud' || !session) return;
+  const dirty = db.songs.filter((s) => synced.get(s.id) !== s.updatedAt);
+  if (!dirty.length) { setSync('idle'); return; }
+  const rows = dirty.map(toRow);
+  const { error } = await sb.from('songs').upsert(rows, { onConflict: 'user_id,id' });
+  if (error) {
+    setSync('error');
+    toast('DB 저장 실패: ' + dbErrorMessage(error), 'error');
+    return;
+  }
+  for (const r of rows) synced.set(r.id, r.updated_at);
+  // 저장하는 동안 또 바뀐 게 있으면 한 번 더
+  if (db.songs.some((s) => synced.get(s.id) !== s.updatedAt)) return cloudSave();
+  setSync('idle');
+}
+
+const hasUnsaved = () => mode === 'cloud' && (syncState === 'saving' || db.songs.some((s) => synced.get(s.id) !== s.updatedAt));
+
+function setSync(state) {
+  syncState = state;
+  renderAccount();
+}
+
+async function enterCloud(s) {
+  session = s;
+  if (location.search.includes('code=')) history.replaceState(null, '', location.pathname + location.hash);
+  const { data, error } = await sb.from('songs').select('*').is('deleted_at', null).order('created_at');
+  if (error) {
+    toast('DB를 불러오지 못했어요: ' + dbErrorMessage(error), 'error');
+    session = null;
+    renderAccount();
+    return;
+  }
+  mode = 'cloud';
+  db = { version: 1, songs: data.map(fromRow) };
+  synced.clear();
+  for (const song of db.songs) synced.set(song.id, song.updatedAt);
+  setSync('idle');
+  render();
+  offerMigration();
+}
+
+function leaveCloud() {
+  mode = 'local';
+  session = null;
+  synced.clear();
+  db = loadDB();
+  setSync('idle');
+  render();
+}
+
+/** 로그인 전 이 브라우저에 넣어 둔 노래를 계정으로 옮길지 한 번 묻는다. */
+function offerMigration() {
+  const flag = `${STORAGE_KEY}:migrated:${session.user.id}`;
+  if (localStorage.getItem(flag)) return;
+  const local = loadDB().songs;
+  const liveCount = local.filter((s) => !s.deletedAt).length;
+  if (!liveCount) return;
+  const m = openModal({
+    title: '이 브라우저의 노래 옮기기',
+    body: `<p style="margin:4px 0 8px;color:var(--text-2);line-height:1.7">
+      로그인 전에 이 브라우저에 저장한 노래 <b>${liveCount}곡</b>이 있어요.<br>
+      계정(DB)으로 옮길까요? 같은 노래가 이미 있으면 이 브라우저의 내용으로 덮어씁니다.<br>
+      <span class="muted">브라우저에 있던 데이터는 지우지 않고 그대로 둡니다.</span></p>`,
+    footer: `<button class="btn ghost" data-mig-no>옮기지 않기</button><button class="btn primary" data-mig-yes>옮기기</button>`,
+  });
+  $('[data-mig-no]', m).addEventListener('click', () => { localStorage.setItem(flag, 'skipped'); closeModal(); });
+  $('[data-mig-yes]', m).addEventListener('click', async () => {
+    const t = Date.now();
+    for (const s of local) {
+      const copy = { ...s, updatedAt: Math.max(s.updatedAt, t) };
+      const i = db.songs.findIndex((x) => x.id === s.id);
+      if (i >= 0) db.songs[i] = copy; else db.songs.push(copy);
+    }
+    closeModal();
+    clearTimeout(saveTimer);
+    saveChain = saveChain.then(cloudSave);
+    await saveChain;
+    if (syncState !== 'error') {
+      localStorage.setItem(flag, 'done');
+      toast(`${liveCount}곡을 계정으로 옮겼어요`);
+    }
+    render();
+  });
+}
+
+/* ---------- 상단 계정 영역 ---------- */
+function renderAccount() {
+  const el = $('#account');
+  if (!el) return;
+  if (!sb) {
+    el.innerHTML = location.protocol === 'file:'
+      ? '<span class="acct-note" title="로그인은 https://ychanyoung.github.io/JPOP/ 에서 할 수 있어요">이 브라우저에 저장</span>'
+      : '';
+    return;
+  }
+  if (mode !== 'cloud' || !session) {
+    el.innerHTML = `<button class="btn outline login-btn" data-action="login">${ICON.google}<span class="btn-label">Google 로그인</span></button>`;
+    return;
+  }
+  const email = session.user.email || '';
+  const status = syncState === 'saving' ? '저장 중' : syncState === 'error' ? '저장 실패' : '저장됨';
+  el.innerHTML = `
+    <span class="sync ${syncState}" title="${syncState === 'error' ? '눌러서 다시 저장' : 'DB에 자동 저장'}" ${syncState === 'error' ? 'data-action="retry-save"' : ''}>${status}</span>
+    <button class="avatar" data-action="account-menu" title="${esc(email)}">${esc((email[0] || '?').toUpperCase())}</button>`;
+}
+
+function openAccountMenu() {
+  const email = session?.user.email || '';
+  const m = openModal({
+    title: '계정',
+    body: `<p style="margin:4px 0 6px"><b>${esc(email)}</b></p>
+      <p class="hint">노래와 단어장이 DB에 자동 저장됩니다. 같은 계정으로 로그인하면 휴대폰에서도 같은 데이터가 보여요.</p>`,
+    footer: `<button class="btn danger" data-logout>로그아웃</button><button class="btn primary" data-action="close-modal">닫기</button>`,
+  });
+  $('[data-logout]', m).addEventListener('click', async () => {
+    if (hasUnsaved()) { toast('저장이 끝난 뒤에 로그아웃해 주세요', 'error'); return; }
+    closeModal();
+    await sb.auth.signOut();
+  });
+}
+
+async function login() {
+  const { error } = await sb.auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo: location.origin + location.pathname },
+  });
+  if (error) toast('로그인 실패: ' + error.message, 'error');
 }
 
 const ui = Object.assign(
@@ -115,7 +298,10 @@ const saveUI = () => {
   localStorage.setItem(UI_KEY, JSON.stringify({ filter, hideMeaning, hideKnown, highlight }));
 };
 
-const getSong = (id) => db.songs.find((s) => s.id === id);
+// 삭제는 deletedAt(ms)만 기록하고 데이터는 남긴다. 화면에는 삭제 안 된 것만 보여 준다.
+const liveSongs = () => db.songs.filter((s) => !s.deletedAt);
+const liveVocab = (song) => song.vocab.filter((v) => !v.deletedAt);
+const getSong = (id) => liveSongs().find((s) => s.id === id);
 
 /* =========================================================
  * 단어장 텍스트 규격 파싱 / 직렬화
@@ -260,9 +446,9 @@ const MOBILE_MENU = '<div class="mobile-only"><button class="btn sm outline" dat
 function renderHome() {
   document.title = 'JPOP 단어장';
   const q = ui.query.trim().toLowerCase();
-  const songs = [...db.songs].sort((a, b) => b.createdAt - a.createdAt);
+  const songs = liveSongs().sort((a, b) => b.createdAt - a.createdAt);
 
-  if (!db.songs.length) {
+  if (!songs.length) {
     app.innerHTML = `
       <div class="page-head"><div><h1>내 노래</h1></div>${MOBILE_MENU}</div>
       <div class="empty">
@@ -276,7 +462,7 @@ function renderHome() {
     return;
   }
 
-  const all = db.songs.flatMap((s) => s.vocab);
+  const all = songs.flatMap(liveVocab);
   const c = countTypes(all);
   const known = all.filter((v) => v.known).length;
 
@@ -286,7 +472,7 @@ function renderHome() {
   let vocabHits = [];
   if (q) {
     for (const s of songs) {
-      for (const v of s.vocab) {
+      for (const v of liveVocab(s)) {
         const hay = [v.term, v.reading, v.meaning, v.note, ...(v.forms || [])].join('\n').toLowerCase();
         if (hay.includes(q)) vocabHits.push({ s, v });
       }
@@ -297,7 +483,7 @@ function renderHome() {
     <div class="page-head">
       <div>
         <h1>${q ? '검색 결과' : '내 노래'}</h1>
-        <p class="muted">${q ? `"${esc(ui.query)}" · 노래 ${list.length}곡 · 단어장 ${vocabHits.length}개` : `${db.songs.length}곡`}</p>
+        <p class="muted">${q ? `"${esc(ui.query)}" · 노래 ${list.length}곡 · 단어장 ${vocabHits.length}개` : `${songs.length}곡`}</p>
       </div>
       ${MOBILE_MENU}
     </div>
@@ -316,7 +502,7 @@ function renderHome() {
             ${coverHtml(s)}
             <div class="song-text"><b>${esc(s.title)}</b><span>${esc(s.artist)}</span></div>
           </div>
-          <div class="chips">${typeChips(s.vocab)}</div>
+          <div class="chips">${typeChips(liveVocab(s))}</div>
           <span class="date">${fmtDate(s.createdAt)}</span>
           <span class="chev">${ICON.chev}</span>
         </a>`).join('')}
@@ -337,9 +523,10 @@ function renderHome() {
 
 function renderSong(song) {
   document.title = `${song.title} - JPOP 단어장`;
-  const { html: lyricsHtml, found } = renderLyrics(song.lyrics, song.vocab);
-  const c = countTypes(song.vocab);
-  const filtered = song.vocab.filter((v) =>
+  const vocab = liveVocab(song);
+  const { html: lyricsHtml, found } = renderLyrics(song.lyrics, vocab);
+  const c = countTypes(vocab);
+  const filtered = vocab.filter((v) =>
     (ui.filter === 'all' || v.type === ui.filter) && !(ui.hideKnown && v.known));
   const yt = parseYouTube(song.youtube);
 
@@ -347,7 +534,7 @@ function renderSong(song) {
         <span class="eyebrow">SONG</span>
         <h1>${esc(song.title)}</h1>
         <p class="artist">${esc(song.artist)}</p>
-        <div class="chips">${typeChips(song.vocab)}</div>
+        <div class="chips">${typeChips(vocab)}</div>
         <div class="hero-actions">
           <button class="btn outline" data-action="edit-song" data-id="${song.id}">${ICON.edit}곡 정보 / 가사 수정</button>
           <button class="btn danger" data-action="delete-song" data-id="${song.id}">${ICON.trash}노래 삭제</button>
@@ -377,14 +564,14 @@ function renderSong(song) {
 
       <aside class="panel vocab-panel ${ui.hideMeaning ? 'hide-meaning' : ''}">
         <div class="panel-head">
-          <h2>단어장 <span class="muted" style="font-weight:500">${song.vocab.length}</span></h2>
+          <h2>단어장 <span class="muted" style="font-weight:500">${vocab.length}</span></h2>
           <div class="acts">
             <button class="btn sm ghost" data-action="bulk-edit" data-id="${song.id}" title="텍스트 규격으로 한 번에 편집">${ICON.text}텍스트 편집</button>
             <button class="btn sm primary" data-action="add-vocab" data-id="${song.id}">${ICON.plus}추가</button>
           </div>
         </div>
         <div class="tabs">
-          <button class="tab ${ui.filter === 'all' ? 'on' : ''}" data-action="filter" data-type="all">전체 <span class="n">${song.vocab.length}</span></button>
+          <button class="tab ${ui.filter === 'all' ? 'on' : ''}" data-action="filter" data-type="all">전체 <span class="n">${vocab.length}</span></button>
           ${TYPE_KEYS.map((k) => `<button class="tab ${ui.filter === k ? 'on' : ''}" data-action="filter" data-type="${k}">${TYPES[k].label} <span class="n">${c[k]}</span></button>`).join('')}
         </div>
         <div class="vocab-tools">
@@ -392,7 +579,7 @@ function renderSong(song) {
           <label class="switch"><input type="checkbox" data-toggle="hideKnown" ${ui.hideKnown ? 'checked' : ''}><i></i>외운 것 숨기기</label>
         </div>
         ${filtered.length ? `<ul class="vocab-list">${filtered.map((v) => vocabCard(v, song, found.has(v.id))).join('')}</ul>`
-          : `<div class="vocab-empty">${song.vocab.length ? '조건에 맞는 항목이 없어요.' : '아직 단어장이 비어 있어요.<br>[추가] 또는 [텍스트 편집]으로 넣어 보세요.'}</div>`}
+          : `<div class="vocab-empty">${vocab.length ? '조건에 맞는 항목이 없어요.' : '아직 단어장이 비어 있어요.<br>[추가] 또는 [텍스트 편집]으로 넣어 보세요.'}</div>`}
       </aside>
     </div>`;
 
@@ -670,7 +857,7 @@ function openBulkEdit(song) {
       <div class="form">
         <p class="hint">한 줄에 한 항목, 칸은 <code>|</code> 로 구분합니다. <code>#</code> 으로 시작하는 줄은 무시됩니다.
           줄 순서가 곧 단어장 순서입니다. 형식이 헷갈리면 <a data-action="guide">입력 규격 보기</a></p>
-        <label class="field"><textarea id="bulk-text" rows="18" class="mono" spellcheck="false">${esc(serializeVocab(song.vocab))}</textarea></label>
+        <label class="field"><textarea id="bulk-text" rows="18" class="mono" spellcheck="false">${esc(serializeVocab(liveVocab(song)))}</textarea></label>
         <div class="form-error" hidden></div>
       </div>`,
     footer: `<span class="left hint" id="bulk-count"></span><button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" data-bulk-save>저장</button>`,
@@ -686,10 +873,16 @@ function openBulkEdit(song) {
   setTimeout(() => ta.focus());
 
   $('[data-bulk-save]', m).addEventListener('click', () => {
-    const r = parseVocab(ta.value, song.vocab);
+    const before = liveVocab(song);
+    const r = parseVocab(ta.value, before);
     if (r.errors.length) { showErrors($('.form-error', m), r.errors, `${r.errors.length}개 줄에 오류가 있어 저장하지 않았어요`); return; }
-    song.vocab = r.entries;
-    song.updatedAt = Date.now();
+    // 텍스트에서 사라진 항목은 지우지 않고 삭제 시각만 기록해서 뒤에 보관
+    const t = Date.now();
+    const keptIds = new Set(r.entries.map((v) => v.id));
+    const removed = before.filter((v) => !keptIds.has(v.id)).map((v) => ({ ...v, deletedAt: t }));
+    const alreadyDeleted = song.vocab.filter((v) => v.deletedAt);
+    song.vocab = [...r.entries, ...removed, ...alreadyDeleted];
+    song.updatedAt = t;
     persist();
     closeModal();
     toast(`단어장 ${r.entries.length}개 항목을 저장했어요`);
@@ -753,7 +946,7 @@ g | 〜ても | | ~해도, ~하더라도 | ても | 동사 て형 + も</pre>
 
 /* ---------- 백업 ---------- */
 function openBackup() {
-  const total = db.songs.reduce((n, s) => n + s.vocab.length, 0);
+  const total = liveSongs().reduce((n, s) => n + liveVocab(s).length, 0);
   const m = openModal({
     title: '백업 / 복원',
     body: `
@@ -761,7 +954,7 @@ function openBackup() {
         <p class="hint">데이터는 이 브라우저의 localStorage에 자동 저장됩니다. 브라우저 데이터를 지우거나 다른 브라우저·PC에서 열면 보이지 않으니, 가끔 파일로 내보내 두세요.</p>
         <div class="backup-card">
           <h4>내보내기</h4>
-          <p>노래 ${db.songs.length}곡 · 단어장 ${total}개 항목을 JSON 파일로 저장합니다.</p>
+          <p>노래 ${liveSongs().length}곡 · 단어장 ${total}개 항목을 JSON 파일로 저장합니다.</p>
           <div class="row"><button class="btn primary" data-export>${ICON.down}JSON 내보내기</button></div>
         </div>
         <div class="backup-card">
@@ -808,20 +1001,25 @@ function openBackup() {
     }
     const mode = $('input[name="imode"]:checked', m).value;
     const apply = () => {
+      const t = Date.now();
       if (mode === 'replace') {
-        db = { version: 1, songs: data.songs };
-      } else {
-        for (const s of data.songs) {
-          const i = db.songs.findIndex((x) => x.id === s.id);
-          if (i >= 0) db.songs[i] = s; else db.songs.push(s);
+        // 파일에 없는 기존 노래는 지우지 않고 삭제 표시만 한다
+        const incoming = new Set(data.songs.map((s) => s.id));
+        for (const s of db.songs) {
+          if (!s.deletedAt && !incoming.has(s.id)) { s.deletedAt = t; s.updatedAt = t; }
         }
+      }
+      for (const s of data.songs) {
+        s.updatedAt = Math.max(s.updatedAt, t); // 가져온 노래도 다시 저장되도록
+        const i = db.songs.findIndex((x) => x.id === s.id);
+        if (i >= 0) db.songs[i] = s; else db.songs.push(s);
       }
       persist();
       closeModal();
       toast(`${data.songs.length}곡을 가져왔어요`);
       render();
     };
-    if (mode === 'replace') confirmDialog(`현재 노래 ${db.songs.length}곡을 모두 지우고 파일 내용(${data.songs.length}곡)으로 바꿉니다.`, apply, '덮어쓰기');
+    if (mode === 'replace') confirmDialog(`현재 노래 ${liveSongs().length}곡을 모두 지우고 파일 내용(${data.songs.length}곡)으로 바꿉니다.`, apply, '덮어쓰기');
     else apply();
     fileInput.value = '';
   });
@@ -843,6 +1041,7 @@ function normalizeSong(s) {
     youtube: String(s.youtube || ''),
     createdAt: Number(s.createdAt) || t,
     updatedAt: Number(s.updatedAt) || t,
+    deletedAt: Number(s.deletedAt) || null,
     vocab: (Array.isArray(s.vocab) ? s.vocab : []).filter((v) => v && TYPE_KEYS.includes(v.type) && v.term && v.meaning).map((v) => ({
       id: safeId(v.id),
       type: v.type,
@@ -852,6 +1051,7 @@ function normalizeSong(s) {
       forms: Array.isArray(v.forms) ? v.forms.map(String) : splitForms(v.forms),
       note: String(v.note || ''),
       known: !!v.known,
+      deletedAt: Number(v.deletedAt) || null,
     })),
   };
 }
@@ -915,10 +1115,13 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const { action, id, vid } = el.dataset;
   const song = id ? getSong(id) : null;
-  const entry = song && vid ? song.vocab.find((v) => v.id === vid) : null;
+  const entry = song && vid ? liveVocab(song).find((v) => v.id === vid) : null;
 
   switch (action) {
     case 'close-modal': closeModal(); break;
+    case 'login': login(); break;
+    case 'account-menu': openAccountMenu(); break;
+    case 'retry-save': saveChain = saveChain.then(cloudSave); setSync('saving'); break;
     case 'play-yt': playYouTube(el); break;
     case 'guide': openGuide(); break;
     case 'backup': openBackup(); break;
@@ -926,8 +1129,9 @@ document.addEventListener('click', (e) => {
     case 'sample-song': addSampleSong(); break;
     case 'edit-song': if (song) openSongForm(song); break;
     case 'delete-song':
-      if (song) confirmDialog(`<b class="jp">${esc(song.title)}</b><br>노래와 단어장 ${song.vocab.length}개 항목을 삭제할까요? 되돌릴 수 없어요.`, () => {
-        db.songs = db.songs.filter((s) => s.id !== song.id);
+      if (song) confirmDialog(`<b class="jp">${esc(song.title)}</b><br>노래와 단어장 ${liveVocab(song).length}개 항목을 삭제할까요?`, () => {
+        song.deletedAt = Date.now();
+        song.updatedAt = song.deletedAt;
         persist();
         toast('노래를 삭제했어요');
         location.hash = '#/';
@@ -937,14 +1141,14 @@ document.addEventListener('click', (e) => {
     case 'edit-vocab': if (entry) openVocabForm(song, entry); break;
     case 'delete-vocab':
       if (entry) confirmDialog(`<b class="jp">${esc(entry.term)}</b> 항목을 삭제할까요?`, () => {
-        song.vocab = song.vocab.filter((v) => v.id !== entry.id);
-        song.updatedAt = Date.now();
+        entry.deletedAt = Date.now();
+        song.updatedAt = entry.deletedAt;
         persist();
         render();
       });
       break;
     case 'toggle-known':
-      if (entry) { entry.known = !entry.known; persist(); render(); }
+      if (entry) { entry.known = !entry.known; song.updatedAt = Date.now(); persist(); render(); }
       break;
     case 'bulk-edit': if (song) openBulkEdit(song); break;
     case 'filter': ui.filter = el.dataset.type; saveUI(); render(); break;
@@ -976,7 +1180,7 @@ app.addEventListener('mouseover', (e) => {
 function openWordSheet(vid) {
   const r = route();
   const song = r.name === 'song' ? getSong(r.id) : null;
-  const v = song && song.vocab.find((x) => x.id === vid);
+  const v = song && liveVocab(song).find((x) => x.id === vid);
   if (!v) return;
   const forms = (v.forms || []).join(', ');
   const m = openModal({
@@ -994,6 +1198,7 @@ function openWordSheet(vid) {
   });
   $('[data-sheet-known]', m).addEventListener('click', () => {
     v.known = !v.known;
+    song.updatedAt = Date.now();
     persist();
     closeModal();
     render();
@@ -1052,10 +1257,32 @@ window.addEventListener('hashchange', () => {
   }
 });
 
-// 다른 탭에서 수정했을 때 동기화
+// 다른 탭에서 수정했을 때 동기화 (브라우저 저장 모드일 때만)
 window.addEventListener('storage', (e) => {
-  if (e.key === STORAGE_KEY) { db = loadDB(); render(); }
+  if (mode === 'local' && e.key === STORAGE_KEY) { db = loadDB(); render(); }
 });
 
+// DB에 아직 저장 안 된 변경이 있으면 창 닫기 전에 경고
+window.addEventListener('beforeunload', (e) => {
+  if (hasUnsaved()) { e.preventDefault(); e.returnValue = ''; }
+});
+
+if (sb) {
+  // 콜백 안에서 바로 await 하지 않도록 setTimeout으로 넘김 (supabase-js 권장 방식)
+  sb.auth.onAuthStateChange((event, s) => {
+    setTimeout(() => {
+      if (s && (event === 'INITIAL_SESSION' || event === 'SIGNED_IN')) {
+        if (!(mode === 'cloud' && session && session.user.id === s.user.id)) enterCloud(s);
+        else session = s;
+      } else if (s && event === 'TOKEN_REFRESHED') {
+        session = s;
+      } else if (!s && mode === 'cloud') {
+        leaveCloud();
+      }
+    }, 0);
+  });
+}
+
 render();
+renderAccount();
 })();

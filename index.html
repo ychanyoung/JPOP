@@ -29,6 +29,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           <span class="btn-label">노래 추가</span>
         </button>
+        <div id="account" class="account"></div>
       </nav>
     </div>
   </header>
@@ -37,6 +38,9 @@
   <div id="modal-root"></div>
   <div id="toast-root"></div>
 
+  <!-- 버전 고정 + 무결성 검사: 파일이 바뀌면 브라우저가 실행을 거부함 (그때는 로그인 없이 브라우저 저장으로 동작) -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"
+    integrity="sha384-52qrr4g2otI6DO3GY9aVkrMvpcIQmZsUFXzMF3SqV/x7cWDxfdXmNBaNj1lio1MV" crossorigin="anonymous"></script>
   <script src="app.js"></script>
 </body>
 </html>

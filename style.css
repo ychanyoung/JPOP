@@ -73,6 +73,24 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .search input { flex: 1; border: 0; outline: 0; background: transparent; color: var(--text); min-width: 0; }
 .top-actions { margin-left: auto; display: flex; gap: 6px; }
 
+/* ---------- account ---------- */
+.account { display: flex; align-items: center; gap: 8px; margin-left: 4px; }
+.account:empty { display: none; }
+.g-icon { stroke: none; }
+.login-btn { gap: 8px; }
+.avatar {
+  width: 36px; height: 36px; border-radius: 50%; border: 0; padding: 0;
+  background: linear-gradient(135deg, #5b8cff, #7a5cff); color: #fff; font-weight: 700; font-size: 15px;
+}
+.avatar:hover { box-shadow: 0 0 0 3px var(--accent-soft); }
+.sync { font-size: 12px; color: var(--text-3); white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; }
+.sync::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--t-phrase); }
+.sync.saving::before { background: var(--t-idiom); animation: blink 1s infinite; }
+.sync.error { color: var(--danger); cursor: pointer; text-decoration: underline; }
+.sync.error::before { background: var(--danger); }
+@keyframes blink { 50% { opacity: .3; } }
+.acct-note { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+
 /* ---------- buttons ---------- */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -423,7 +441,8 @@ details.field[open] summary { margin-bottom: 6px; }
 @media (max-width: 680px) {
   .topbar-inner { padding: 0 16px; gap: 12px; }
   .brand-text, .top-actions .ghost, .top-actions .btn-label { display: none; }
-  .top-actions .btn.primary { width: 40px; padding: 0; }
+  .top-actions .btn.primary, .top-actions .login-btn { width: 40px; padding: 0; }
+  .account .sync, .account .acct-note { display: none; }
   .mobile-only { display: flex; }
   #app { padding: 24px 16px 80px; }
   .back { margin-bottom: 14px; }
