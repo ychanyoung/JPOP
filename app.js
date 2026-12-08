@@ -149,11 +149,28 @@ const toRow = (s) => ({
   created_at: s.createdAt,
   updated_at: s.updatedAt,
   deleted_at: s.deletedAt || null,
+  is_public: !!s.isPublic,
 });
 
-const fromRow = (r) => normalizeSong({
-  id: r.id, title: r.title, artist: r.artist, lyrics: r.lyrics, youtube: r.youtube, vocab: r.vocab,
-  createdAt: r.created_at, updatedAt: r.updated_at, deletedAt: r.deleted_at,
+// owner: 그 곡을 올린 계정 id. 다른 계정의 곡(= 운영자가 올린 전체 곡)은 읽기 전용으로 다룬다
+const fromRow = (r) => ({
+  ...normalizeSong({
+    id: r.id, title: r.title, artist: r.artist, lyrics: r.lyrics, youtube: r.youtube, vocab: r.vocab,
+    createdAt: r.created_at, updatedAt: r.updated_at, deletedAt: r.deleted_at,
+  }),
+  isPublic: !!r.is_public,
+  owner: r.user_id,
+});
+
+/** 내가 고칠 수 있는 곡인지. 로그인 전(이 브라우저 저장)이나 owner가 없는 곡은 모두 내 곡 */
+const isMine = (s) => !s.owner || !session || s.owner === session.user.id;
+
+/** 전체 곡의 외움 표시를 계정별 기록(song_progress)으로 저장할 행 */
+const toProgressRow = (s) => ({
+  user_id: session.user.id,
+  song_owner: s.owner,
+  song_id: s.id,
+  known: s.vocab.filter((v) => v.known).map((v) => v.id),
 });
 
 function dbErrorMessage(error) {
@@ -168,14 +185,24 @@ async function cloudSave() {
   if (mode !== 'cloud' || !session) return;
   const dirty = db.songs.filter((s) => synced.get(s.id) !== s.updatedAt);
   if (!dirty.length) { setSync('idle'); return; }
-  const rows = dirty.map(toRow);
-  const { error } = await sb.from('songs').upsert(rows, { onConflict: 'user_id,id' });
-  if (error) {
+  // 내 곡은 songs에, 다른 계정이 올린 전체 곡은 외움 표시만 song_progress에 저장
+  const mine = dirty.filter(isMine);
+  const others = dirty.filter((s) => !isMine(s));
+  const marks = dirty.map((s) => [s.id, s.updatedAt]);
+  const fail = (error) => {
     setSync('error');
     toast('DB 저장 실패: ' + dbErrorMessage(error), 'error');
-    return;
+  };
+  if (mine.length) {
+    const { error } = await sb.from('songs').upsert(mine.map(toRow), { onConflict: 'user_id,id' });
+    if (error) return fail(error);
   }
-  for (const r of rows) synced.set(r.id, r.updated_at);
+  if (others.length) {
+    const { error } = await sb.from('song_progress')
+      .upsert(others.map(toProgressRow), { onConflict: 'user_id,song_owner,song_id' });
+    if (error) return fail(error);
+  }
+  for (const [id, t] of marks) synced.set(id, t);
   // 저장하는 동안 또 바뀐 게 있으면 한 번 더
   if (db.songs.some((s) => synced.get(s.id) !== s.updatedAt)) return cloudSave();
   setSync('idle');
@@ -198,8 +225,20 @@ async function enterCloud(s) {
     renderAccount();
     return;
   }
+  const songs = data.map(fromRow);
+  // 전체 곡에 들어 있는 외움 표시는 올린 사람의 것이므로 지우고, 내 기록으로 다시 채운다
+  const others = songs.filter((song) => song.owner !== s.user.id);
+  if (others.length) {
+    for (const song of others) for (const v of song.vocab) v.known = false;
+    const { data: prog } = await sb.from('song_progress').select('song_owner, song_id, known');
+    const map = new Map((prog || []).map((p) => [p.song_owner + '/' + p.song_id, new Set(p.known)]));
+    for (const song of others) {
+      const set = map.get(song.owner + '/' + song.id);
+      if (set) for (const v of song.vocab) v.known = set.has(v.id);
+    }
+  }
   mode = 'cloud';
-  db = { version: 1, songs: data.map(fromRow) };
+  db = { version: 1, songs };
   synced.clear();
   for (const song of db.songs) synced.set(song.id, song.updatedAt);
   setSync('idle');
@@ -502,8 +541,9 @@ async function acceptShare(sh) {
     .filter((s) => s && typeof s === 'object')
     .map((s, i) => normalizeSong({ ...s, id: uid(), createdAt: t + i, updatedAt: t, deletedAt: null }));
   if (!incoming.length) return respondShare(sh, 'declined');
-  if (!isOwner() && liveSongs().length + incoming.length > SONG_LIMIT) {
-    toast(`곡은 계정당 ${SONG_LIMIT}곡까지예요. 지금 ${liveSongs().length}곡이라 ${incoming.length}곡을 더 받을 수 없어요`, 'error');
+  const myCount = liveSongs().filter(isMine).length;
+  if (!isOwner() && myCount + incoming.length > SONG_LIMIT) {
+    toast(`곡은 계정당 ${SONG_LIMIT}곡까지예요. 지금 ${myCount}곡이라 ${incoming.length}곡을 더 받을 수 없어요`, 'error');
     return false;
   }
   db.songs.push(...incoming);
@@ -688,6 +728,24 @@ function typeChips(vocab) {
 // 좁은 화면에서는 상단바의 '입력 규격', '백업'이 숨겨지므로 홈 제목 옆에 표시
 const MOBILE_MENU = '<div class="mobile-only"><button class="btn sm outline" data-action="guide">입력 규격</button><button class="btn sm outline" data-action="backup">백업</button></div>';
 
+function songTable(list) {
+  return `
+    <div class="chart">
+      <div class="chart-head"><span style="text-align:center">#</span><span>곡 정보</span><span>단어장</span><span>추가일</span><span></span></div>
+      ${list.map((s, i) => `
+        <a class="song-row" href="#/song/${s.id}">
+          <span class="idx">${String(i + 1).padStart(2, '0')}</span>
+          <div class="song-main">
+            ${coverHtml(s)}
+            <div class="song-text"><b>${esc(s.title)}</b><span>${esc(s.artist)}</span></div>
+          </div>
+          <div class="chips">${typeChips(liveVocab(s))}</div>
+          <span class="date">${fmtDate(s.createdAt)}</span>
+          <span class="chev">${ICON.chev}</span>
+        </a>`).join('')}
+    </div>`;
+}
+
 function renderHome() {
   document.title = 'JPOP 단어장';
   const q = ui.query.trim().toLowerCase();
@@ -701,6 +759,7 @@ function renderHome() {
         <p>노래 제목, 가수, 가사를 넣고 단어장을 만들어 보세요.</p>
         <div class="btns">
           <button class="btn primary" data-action="add-song">${ICON.plus}노래 추가</button>
+          ${isOwner() ? `<button class="btn outline" data-action="add-public-song">${ICON.plus}전체 곡 추가</button>` : ''}
           <button class="btn outline" data-action="sample-song">예시 곡으로 둘러보기</button>
         </div>
       </div>`;
@@ -724,11 +783,17 @@ function renderHome() {
     }
   }
 
+  const publicList = list.filter((s) => s.isPublic);
+  const myList = list.filter((s) => !s.isPublic && isMine(s));
+  const showPublic = publicList.length || (isOwner() && !q);
+  const songCount = songs.filter((s) => s.isPublic).length;
+
   app.innerHTML = `
     <div class="page-head">
       <div>
-        <h1>${q ? '검색 결과' : '내 노래'}</h1>
-        <p class="muted">${q ? `"${esc(ui.query)}" · 노래 ${list.length}곡 · 단어장 ${vocabHits.length}개` : `${songs.length}곡`}</p>
+        <h1>${q ? '검색 결과' : '노래 목록'}</h1>
+        <p class="muted">${q ? `"${esc(ui.query)}" · 노래 ${list.length}곡 · 단어장 ${vocabHits.length}개`
+          : songCount ? `전체 곡 ${songCount}곡 · 내 노래 ${songs.length - songCount}곡` : `${songs.length}곡`}</p>
       </div>
       ${MOBILE_MENU}
     </div>
@@ -737,21 +802,19 @@ function renderHome() {
       <div class="stat"><b>${all.length}</b><span>전체<span class="stat-extra"> 항목 · 외움 ${known}</span></span></div>
       ${TYPE_KEYS.map((k) => `<div class="stat"><b>${c[k]}</b><span><i class="dot" style="background:var(--t-${k})"></i>${TYPES[k].label}</span></div>`).join('')}
     </div>`}
-    ${list.length ? `
-    <div class="chart">
-      <div class="chart-head"><span style="text-align:center">#</span><span>곡 정보</span><span>단어장</span><span>추가일</span><span></span></div>
-      ${list.map((s, i) => `
-        <a class="song-row" href="#/song/${s.id}">
-          <span class="idx">${String(i + 1).padStart(2, '0')}</span>
-          <div class="song-main">
-            ${coverHtml(s)}
-            <div class="song-text"><b>${esc(s.title)}</b><span>${esc(s.artist)}</span></div>
-          </div>
-          <div class="chips">${typeChips(liveVocab(s))}</div>
-          <span class="date">${fmtDate(s.createdAt)}</span>
-          <span class="chev">${ICON.chev}</span>
-        </a>`).join('')}
-    </div>` : (q ? '' : '')}
+    ${showPublic ? `
+    <div class="list-head">
+      <h2 class="section-title">전체 곡 <span class="muted">${publicList.length}</span></h2>
+      <span class="hint">${isOwner() ? '로그인한 모든 계정에 보이는 곡' : '운영자가 올린 곡 · 내 노래로 담으면 직접 고칠 수 있어요'}</span>
+      ${isOwner() && !q ? `<button class="btn sm primary" data-action="add-public-song">${ICON.plus}전체 곡 추가</button>` : ''}
+    </div>
+    ${publicList.length ? songTable(publicList) : '<div class="list-empty">아직 전체 곡이 없어요.</div>'}` : ''}
+    ${!q || myList.length ? `
+    <div class="list-head">
+      <h2 class="section-title">내 노래 <span class="muted">${myList.length}</span></h2>
+      ${showPublic ? '<span class="hint">나만 보는 곡</span>' : ''}
+    </div>
+    ${myList.length ? songTable(myList) : `<div class="list-empty">아직 내 노래가 없어요. <button class="btn sm outline" data-action="add-song">${ICON.plus}노래 추가</button></div>`}` : ''}
     ${q && vocabHits.length ? `
       <h2 class="section-title">단어장에서 찾음</h2>
       <div class="result-list">
@@ -775,14 +838,18 @@ function renderSong(song) {
     (ui.filter === 'all' || v.type === ui.filter) && !(ui.hideKnown && v.known));
   const yt = parseYouTube(song.youtube);
 
+  const mine = isMine(song);
   const metaHtml = `
-        <span class="eyebrow">SONG</span>
+        <span class="eyebrow">${song.isPublic ? '전체 곡' : 'SONG'}</span>
         <h1>${esc(song.title)}</h1>
         <p class="artist">${esc(song.artist)}</p>
         <div class="chips">${typeChips(vocab)}</div>
         <div class="hero-actions">
+          ${mine ? `
           <button class="btn outline" data-action="edit-song" data-id="${song.id}">${ICON.edit}곡 정보 / 가사 수정</button>
-          <button class="btn danger" data-action="delete-song" data-id="${song.id}">${ICON.trash}노래 삭제</button>
+          <button class="btn danger" data-action="delete-song" data-id="${song.id}">${ICON.trash}노래 삭제</button>` : `
+          <button class="btn primary" data-action="copy-song" data-id="${song.id}">${ICON.plus}내 노래로 담기</button>
+          <span class="hint">전체 곡은 운영자만 고칠 수 있어요. 외움 표시는 내 계정에 따로 저장돼요.</span>`}
         </div>`;
 
   const playerHtml = yt ? `
@@ -812,8 +879,8 @@ function renderSong(song) {
           <h2>단어장 <span class="muted" style="font-weight:500">${vocab.length}</span></h2>
           <div class="acts">
             <button class="btn sm ghost" data-action="study" data-id="${song.id}" title="지금 목록을 카드로 넘기며 보기" ${filtered.length ? '' : 'disabled'}>${ICON.cards}카드</button>
-            <button class="btn sm ghost" data-action="bulk-edit" data-id="${song.id}" title="텍스트 규격으로 한 번에 편집">${ICON.text}텍스트 편집</button>
-            <button class="btn sm primary" data-action="add-vocab" data-id="${song.id}">${ICON.plus}추가</button>
+            ${mine ? `<button class="btn sm ghost" data-action="bulk-edit" data-id="${song.id}" title="텍스트 규격으로 한 번에 편집">${ICON.text}텍스트 편집</button>
+            <button class="btn sm primary" data-action="add-vocab" data-id="${song.id}">${ICON.plus}추가</button>` : ''}
           </div>
         </div>
         <div class="tabs">
@@ -824,7 +891,7 @@ function renderSong(song) {
           <label class="switch"><input type="checkbox" data-toggle="hideMeaning" ${ui.hideMeaning ? 'checked' : ''}><i></i>뜻 가리기</label>
           <label class="switch"><input type="checkbox" data-toggle="hideKnown" ${ui.hideKnown ? 'checked' : ''}><i></i>외운 것 숨기기</label>
         </div>
-        ${filtered.length ? `<ul class="vocab-list">${filtered.map((v) => vocabCard(v, song, found.has(v.id))).join('')}</ul>`
+        ${filtered.length ? `<ul class="vocab-list">${filtered.map((v) => vocabCard(v, song, found.has(v.id), mine)).join('')}</ul>`
           : `<div class="vocab-empty">${vocab.length ? '조건에 맞는 항목이 없어요.' : '아직 단어장이 비어 있어요.<br>[추가] 또는 [텍스트 편집]으로 넣어 보세요.'}</div>`}
       </aside>
     </div>`;
@@ -1034,18 +1101,18 @@ function openStudy(song) {
   draw();
 }
 
-function vocabCard(v, song, inLyrics) {
+function vocabCard(v, song, inLyrics, mine = true) {
   const forms = (v.forms || []).join(', ');
   return `
     <li class="vcard t-${v.type} ${v.known ? 'known' : ''}" id="v-${v.id}" data-vid="${v.id}">
       <div class="vc-top">
         <button class="check-btn" data-action="toggle-known" data-id="${song.id}" data-vid="${v.id}" title="외움 표시">${ICON.check}</button>
         <span class="chip t-${v.type}">${TYPES[v.type].label}</span>
-        ${inLyrics ? '' : '<span class="vc-warn" title="가사 속 형태를 입력하면 가사에 표시됩니다">가사에서 못 찾음</span>'}
-        <div class="acts">
+        ${inLyrics || !mine ? '' : '<span class="vc-warn" title="가사 속 형태를 입력하면 가사에 표시됩니다">가사에서 못 찾음</span>'}
+        ${mine ? `<div class="acts">
           <button class="icon-btn" data-action="edit-vocab" data-id="${song.id}" data-vid="${v.id}" title="수정">${ICON.edit}</button>
           <button class="icon-btn danger" data-action="delete-vocab" data-id="${song.id}" data-vid="${v.id}" title="삭제">${ICON.trash}</button>
-        </div>
+        </div>` : ''}
       </div>
       <div class="vc-head"><span class="vc-term">${esc(v.term)}</span>${v.reading ? `<span class="vc-reading">${esc(v.reading)}</span>` : ''}</div>
       <div class="vc-meaning" data-action="reveal">${esc(v.meaning)}</div>
@@ -1101,11 +1168,11 @@ function showErrors(box, errors, title) {
 }
 
 /* ---------- 노래 추가 / 수정 ---------- */
-function openSongForm(song) {
+function openSongForm(song, opts = {}) {
   const isNew = !song;
-  const s = song || { title: '', artist: '', lyrics: '', youtube: '' };
+  const s = song || { title: '', artist: '', lyrics: '', youtube: '', isPublic: !!opts.isPublic };
   const m = openModal({
-    title: isNew ? '노래 추가' : '곡 정보 / 가사 수정',
+    title: isNew ? (s.isPublic ? '전체 곡 추가' : '노래 추가') : '곡 정보 / 가사 수정',
     size: 'wide',
     body: `
       <form id="song-form" class="form" novalidate>
@@ -1118,6 +1185,9 @@ function openSongForm(song) {
             <button type="button" class="btn sm outline" data-clean-lyrics>일본어 가사만 남기기</button>
             <span class="hint">한글 발음·번역 줄, [Chorus] 같은 표시, 출처 줄을 지우고 일본어 줄만 남깁니다.</span>
           </div></label>
+        ${isOwner() ? `
+        <label class="check public-check"><input type="checkbox" name="isPublic" ${s.isPublic ? 'checked' : ''}>
+          전체 곡으로 올리기 <span class="hint">켜면 로그인한 모든 계정의 [전체 곡]에 보여요. 끄면 나만 봅니다.</span></label>` : ''}
         <label class="field"><span>YouTube 링크<small>선택</small></span><input name="youtube" value="${esc(s.youtube || '')}" placeholder="https://youtu.be/..."><span class="hint">넣으면 노래 화면에서 바로 재생할 수 있어요. 주소 끝에 ?t=30 처럼 시간을 붙이면 그 시점부터 재생합니다.</span></label>
         ${isNew ? `
         <details class="field">
@@ -1148,6 +1218,7 @@ function openSongForm(song) {
     const artist = f.artist.value.trim();
     const lyrics = f.lyrics.value.replace(/\s+$/, '');
     const youtube = f.youtube.value.trim();
+    const isPublic = isOwner() && !!(f.isPublic && f.isPublic.checked);
     const errBox = $('.form-error', f);
     const errs = [];
     if (!title) errs.push({ msg: '노래 제목을 입력하세요.' });
@@ -1164,14 +1235,15 @@ function openSongForm(song) {
 
     const t = Date.now();
     if (isNew) {
-      const ns = { id: uid(), title, artist, lyrics, youtube, vocab, createdAt: t, updatedAt: t };
+      const ns = { id: uid(), title, artist, lyrics, youtube, vocab, isPublic, createdAt: t, updatedAt: t };
       db.songs.push(ns);
       if (!persist()) { db.songs.pop(); return; }
       closeModal();
-      toast('노래를 추가했어요');
+      toast(isPublic ? '전체 곡에 올렸어요' : '노래를 추가했어요');
       location.hash = `#/song/${ns.id}`;
     } else {
       Object.assign(song, { title, artist, lyrics, youtube, updatedAt: t });
+      if (isOwner()) song.isPublic = isPublic;
       persist();
       closeModal();
       toast('저장했어요');
@@ -1357,7 +1429,8 @@ function openBackup() {
   });
 
   $('[data-export]', m).addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify({ ...db, exportedAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
+    const songs = db.songs.filter(isMine).map(({ owner, isPublic, ...rest }) => rest);
+    const blob = new Blob([JSON.stringify({ ...db, songs, exportedAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     const d = new Date();
     a.href = URL.createObjectURL(blob);
@@ -1389,13 +1462,15 @@ function openBackup() {
         // 파일에 없는 기존 노래는 지우지 않고 삭제 표시만 한다
         const incoming = new Set(data.songs.map((s) => s.id));
         for (const s of db.songs) {
-          if (!s.deletedAt && !incoming.has(s.id)) { s.deletedAt = t; s.updatedAt = t; }
+          if (isMine(s) && !s.isPublic && !s.deletedAt && !incoming.has(s.id)) { s.deletedAt = t; s.updatedAt = t; }
         }
       }
       for (const s of data.songs) {
         s.updatedAt = Math.max(s.updatedAt, t); // 가져온 노래도 다시 저장되도록
         const i = db.songs.findIndex((x) => x.id === s.id);
-        if (i >= 0) db.songs[i] = s; else db.songs.push(s);
+        if (i >= 0 && !isMine(db.songs[i])) s.id = uid(); // 전체 곡과 id가 겹치면 새 곡으로
+        const j = db.songs.findIndex((x) => x.id === s.id);
+        if (j >= 0) { s.isPublic = db.songs[j].isPublic; db.songs[j] = s; } else db.songs.push(s);
       }
       persist();
       closeModal();
@@ -1437,6 +1512,19 @@ function normalizeSong(s) {
       deletedAt: Number(v.deletedAt) || null,
     })),
   };
+}
+
+/* ---------- 전체 곡을 내 노래로 복사 (외움 표시는 그대로 가져감) ---------- */
+function copySong(song) {
+  const myCount = liveSongs().filter(isMine).length;
+  if (!isOwner() && myCount >= SONG_LIMIT) { toast(`곡은 계정당 ${SONG_LIMIT}곡까지예요`, 'error'); return; }
+  const t = Date.now();
+  const ns = normalizeSong({ ...song, id: uid(), createdAt: t, updatedAt: t, deletedAt: null,
+    vocab: liveVocab(song).map((v) => ({ ...v, id: uid() })) });
+  db.songs.push(ns);
+  if (!persist()) { db.songs.pop(); return; }
+  toast('내 노래에 담았어요. 이제 직접 고칠 수 있어요');
+  location.hash = `#/song/${ns.id}`;
 }
 
 /* ---------- 예시 곡 (직접 지은 가사) ---------- */
@@ -1499,6 +1587,7 @@ document.addEventListener('click', (e) => {
   const { action, id, vid } = el.dataset;
   const song = id ? getSong(id) : null;
   const entry = song && vid ? liveVocab(song).find((v) => v.id === vid) : null;
+  const editable = song && isMine(song);
 
   switch (action) {
     case 'close-modal': closeModal(); break;
@@ -1511,10 +1600,12 @@ document.addEventListener('click', (e) => {
     case 'guide': openGuide(); break;
     case 'backup': openBackup(); break;
     case 'add-song': openSongForm(); break;
+    case 'add-public-song': if (isOwner()) openSongForm(null, { isPublic: true }); break;
+    case 'copy-song': if (song) copySong(song); break;
     case 'sample-song': addSampleSong(); break;
-    case 'edit-song': if (song) openSongForm(song); break;
+    case 'edit-song': if (editable) openSongForm(song); break;
     case 'delete-song':
-      if (song) confirmDialog(`<b class="jp">${esc(song.title)}</b><br>노래와 단어장 ${liveVocab(song).length}개 항목을 삭제할까요?`, () => {
+      if (editable) confirmDialog(`<b class="jp">${esc(song.title)}</b><br>노래와 단어장 ${liveVocab(song).length}개 항목을 삭제할까요?${song.isPublic ? '<br>전체 곡이라 모든 계정에서 사라져요.' : ''}`, () => {
         song.deletedAt = Date.now();
         song.updatedAt = song.deletedAt;
         persist();
@@ -1522,10 +1613,10 @@ document.addEventListener('click', (e) => {
         location.hash = '#/';
       });
       break;
-    case 'add-vocab': if (song) openVocabForm(song); break;
-    case 'edit-vocab': if (entry) openVocabForm(song, entry); break;
+    case 'add-vocab': if (editable) openVocabForm(song); break;
+    case 'edit-vocab': if (editable && entry) openVocabForm(song, entry); break;
     case 'delete-vocab':
-      if (entry) confirmDialog(`<b class="jp">${esc(entry.term)}</b> 항목을 삭제할까요?`, () => {
+      if (editable && entry) confirmDialog(`<b class="jp">${esc(entry.term)}</b> 항목을 삭제할까요?`, () => {
         entry.deletedAt = Date.now();
         song.updatedAt = entry.deletedAt;
         persist();
@@ -1535,7 +1626,7 @@ document.addEventListener('click', (e) => {
     case 'toggle-known':
       if (entry) { entry.known = !entry.known; song.updatedAt = Date.now(); persist(); render(); }
       break;
-    case 'bulk-edit': if (song) openBulkEdit(song); break;
+    case 'bulk-edit': if (editable) openBulkEdit(song); break;
     case 'study': if (song) openStudy(song); break;
     case 'filter': ui.filter = el.dataset.type; saveUI(); render(); break;
     case 'reveal':
