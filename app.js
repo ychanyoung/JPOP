@@ -384,9 +384,11 @@ async function loadInbox() {
 
 /** 전달에 가사가 들어 있는지 한눈에: 전부 / 없음 / 일부 */
 function lyricsLabel(list) {
-  const n = list.filter((s) => typeof s.lyrics === 'string' && s.lyrics.trim()).length;
+  const has = (s, k) => typeof s[k] === 'string' && s[k].trim();
+  const n = list.filter((s) => has(s, 'lyrics') || has(s, 'translation')).length;
   if (!n) return '가사 없음';
-  return n === list.length ? '가사 포함' : `가사 ${n}곡 포함`;
+  const what = list.some((s) => has(s, 'translation')) ? '가사·해석' : '가사';
+  return n === list.length ? `${what} 포함` : `${what} ${n}곡 포함`;
 }
 
 /** 보낸 전달 중 아직 상대가 확인하지 않은 것 (취소할 수 있는 것) */
@@ -1288,6 +1290,8 @@ function openSongForm(song, opts = {}) {
     if (!title) errs.push({ msg: '노래 제목을 입력하세요.' });
     if (!artist) errs.push({ msg: '가수를 입력하세요.' });
     if (!lyrics.trim()) errs.push({ msg: '가사를 입력하세요.' });
+    if (lyrics.length > 50000) errs.push({ msg: '가사는 50000자까지 넣을 수 있어요.' });
+    if (translation.length > 50000) errs.push({ msg: '해석은 50000자까지 넣을 수 있어요.' });
     if (youtube && !parseYouTube(youtube)) errs.push({ msg: 'YouTube 영상 링크를 알아볼 수 없어요. 영상 페이지 주소나 공유 링크(https://youtu.be/...)를 넣어 주세요.' });
     let vocab = [];
     if (isNew && f.vocab && f.vocab.value.trim()) {
