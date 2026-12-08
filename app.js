@@ -84,7 +84,8 @@ function loadDB() {
   try {
     const d = JSON.parse(raw);
     if (!d || !Array.isArray(d.songs)) throw new Error('bad shape');
-    return d;
+    // 저장된 값도 화면에 그리기 전에 같은 규칙으로 정리 (id, type 검사)
+    return { version: 1, songs: d.songs.filter((s) => s && typeof s === 'object').map(normalizeSong) };
   } catch (e) {
     // 깨진 데이터는 덮어쓰기 전에 따로 보관
     localStorage.setItem(`${STORAGE_KEY}:corrupt:${Date.now()}`, raw);
@@ -826,19 +827,24 @@ function openBackup() {
   });
 }
 
+// id는 HTML 속성과 주소(#/song/id)에 그대로 들어가므로 안전한 글자만 허용
+function safeId(id) {
+  return /^[\w-]{1,40}$/.test(String(id ?? '')) ? String(id) : uid();
+}
+
 function normalizeSong(s) {
   if (!s || typeof s !== 'object') throw new Error('잘못된 노래 데이터');
   const t = Date.now();
   return {
-    id: String(s.id || uid()),
+    id: safeId(s.id),
     title: String(s.title || '').trim() || '(제목 없음)',
     artist: String(s.artist || '').trim() || '(가수 없음)',
     lyrics: String(s.lyrics || ''),
     youtube: String(s.youtube || ''),
     createdAt: Number(s.createdAt) || t,
     updatedAt: Number(s.updatedAt) || t,
-    vocab: (Array.isArray(s.vocab) ? s.vocab : []).filter((v) => v && TYPES[v.type] && v.term && v.meaning).map((v) => ({
-      id: String(v.id || uid()),
+    vocab: (Array.isArray(s.vocab) ? s.vocab : []).filter((v) => v && TYPE_KEYS.includes(v.type) && v.term && v.meaning).map((v) => ({
+      id: safeId(v.id),
       type: v.type,
       term: String(v.term),
       reading: String(v.reading || ''),
