@@ -333,6 +333,59 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   background: #fff; border-radius: 20px; box-shadow: var(--shadow-lg); animation: pop .18s ease;
 }
 .modal.wide { width: min(820px, 100%); }
+
+/* ---------- 카드 보기 ---------- */
+.modal.study { width: min(720px, 100%); }
+.study-wrap { display: flex; flex-direction: column; gap: 16px; padding-bottom: 4px; }
+.study-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.study-count { font-size: 14px; color: var(--text-3); white-space: nowrap; }
+.study-count b { color: var(--text); font-size: 16px; }
+.study-progress { flex: 1; min-width: 80px; height: 4px; background: var(--line); border-radius: 4px; overflow: hidden; }
+.study-progress i { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width .25s; }
+.study-bar .btn.on, .study-foot .btn.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.study-stage { display: flex; align-items: stretch; gap: 10px; }
+.study-nav {
+  flex: 0 0 44px; border: 1px solid var(--line); background: var(--bg); border-radius: var(--radius);
+  display: flex; align-items: center; justify-content: center; color: var(--text-2); cursor: pointer;
+}
+.study-nav svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.study-nav:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.study-nav:disabled { opacity: .35; cursor: default; }
+.study-card {
+  flex: 1; min-width: 0; min-height: 320px; padding: 28px 28px 24px; border: 1px solid var(--line);
+  border-top: 4px solid var(--t-word); border-radius: var(--radius); background: var(--bg); box-shadow: var(--shadow);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px;
+  cursor: pointer; user-select: none; position: relative;
+}
+.study-card.t-idiom { border-top-color: var(--t-idiom); }
+.study-card.t-phrase { border-top-color: var(--t-phrase); }
+.study-card.t-grammar { border-top-color: var(--t-grammar); }
+.study-card.known::after { content: "외움"; position: absolute; top: 14px; right: 16px; font-size: 12px; font-weight: 700; color: var(--accent); }
+.study-card .chip { position: absolute; top: 14px; left: 16px; }
+.sc-term { font-family: var(--font-jp); font-size: clamp(30px, 6vw, 44px); font-weight: 700; line-height: 1.25; word-break: keep-all; overflow-wrap: anywhere; }
+.sc-reading { font-family: var(--font-jp); font-size: 17px; color: var(--text-3); }
+.sc-back { margin-top: 14px; width: 100%; display: flex; flex-direction: column; gap: 6px; align-items: center; transition: filter .2s; }
+.sc-back.hidden { filter: blur(8px); opacity: .55; }
+.sc-meaning { font-size: 20px; font-weight: 600; color: var(--text); }
+.sc-sub { font-size: 14px; color: var(--text-2); }
+.sc-sub b { color: var(--text-3); font-weight: 600; margin-right: 8px; }
+.sc-tap { margin-top: 10px; font-size: 13px; color: var(--text-3); }
+.study-card.in-right { animation: slide-in-right .22s ease-out; }
+.study-card.in-left { animation: slide-in-left .22s ease-out; }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(36px); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-left { from { opacity: 0; transform: translateX(-36px); } to { opacity: 1; transform: none; } }
+.study-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.study-keys { font-size: 12px; color: var(--text-3); }
+.study-swipe { display: none; font-size: 12px; color: var(--text-3); text-align: center; }
+@media (max-width: 680px) {
+  .study-nav { display: none; }
+  .study-card { min-height: 52vh; padding: 36px 18px 20px; }
+  .study-keys { display: none; }
+  .study-foot { flex-direction: column; }
+  .study-swipe { display: block; }
+  .study-foot .btn { width: 100%; justify-content: center; }
+}
+@media (prefers-reduced-motion: reduce) { .study-card.in-right, .study-card.in-left { animation: none; } }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 20px 24px 8px; }
 .modal-head h3 { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -.02em; }
 .modal-body { padding: 8px 24px 16px; overflow-y: auto; min-width: 0; }

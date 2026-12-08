@@ -31,6 +31,10 @@ const ICON = {
   text: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14"/></svg>',
+  cards: '<svg viewBox="0 0 24 24"><rect x="3" y="6" width="14" height="14" rx="2"/><path d="M7 3h12a2 2 0 0 1 2 2v12"/></svg>',
+  prev: '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+  next: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+  shuffle: '<svg viewBox="0 0 24 24"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>',
   google: '<svg viewBox="0 0 24 24" class="g-icon"><path fill="#4285F4" d="M22.6 12.2c0-.8-.1-1.5-.2-2.2H12v4.2h5.9a5 5 0 0 1-2.2 3.3v2.7h3.6c2.1-1.9 3.3-4.8 3.3-8z"/><path fill="#34A853" d="M12 23c3 0 5.5-1 7.3-2.7l-3.6-2.7c-1 .7-2.2 1.1-3.7 1.1-2.9 0-5.3-1.9-6.2-4.5H2.1v2.8A11 11 0 0 0 12 23z"/><path fill="#FBBC05" d="M5.8 14.2a6.6 6.6 0 0 1 0-4.3V7.1H2.1a11 11 0 0 0 0 9.9l3.7-2.8z"/><path fill="#EA4335" d="M12 5.4c1.6 0 3.1.6 4.2 1.6l3.2-3.2A11 11 0 0 0 2.1 7.1l3.7 2.8C6.7 7.3 9.1 5.4 12 5.4z"/></svg>',
 };
 
@@ -566,6 +570,7 @@ function renderSong(song) {
         <div class="panel-head">
           <h2>단어장 <span class="muted" style="font-weight:500">${vocab.length}</span></h2>
           <div class="acts">
+            <button class="btn sm ghost" data-action="study" data-id="${song.id}" title="지금 목록을 카드로 넘기며 보기" ${filtered.length ? '' : 'disabled'}>${ICON.cards}카드</button>
             <button class="btn sm ghost" data-action="bulk-edit" data-id="${song.id}" title="텍스트 규격으로 한 번에 편집">${ICON.text}텍스트 편집</button>
             <button class="btn sm primary" data-action="add-vocab" data-id="${song.id}">${ICON.plus}추가</button>
           </div>
@@ -649,6 +654,143 @@ function playYouTube(btn) {
   iframe.allowFullscreen = true;
   iframe.referrerPolicy = 'strict-origin-when-cross-origin';
   btn.replaceWith(iframe);
+}
+
+/* =========================================================
+ * 카드 보기 (슬라이드로 넘기며 외우기)
+ *  - 지금 단어장 목록(종류 탭, 외운 것 숨기기 적용 결과)을 그대로 카드로 만든다
+ *  - 뜻 가리기는 단어장 설정과 같은 값을 쓰고, 카드마다 탭/스페이스로 펼친다
+ * ======================================================= */
+function openStudy(song) {
+  const base = liveVocab(song).filter((v) =>
+    (ui.filter === 'all' || v.type === ui.filter) && !(ui.hideKnown && v.known));
+  if (!base.length) return;
+  const st = { order: base.map((v) => v.id), i: 0, revealed: false, shuffled: false };
+
+  const m = openModal({
+    title: `카드 보기 · ${song.title}`,
+    size: 'study',
+    body: '<div class="study-wrap"></div>',
+  });
+  const root = $('.study-wrap', m);
+  const entry = () => liveVocab(song).find((v) => v.id === st.order[st.i]);
+
+  function draw(dir = 0) {
+    const v = entry();
+    if (!v) { closeModal(); return; }
+    const hidden = ui.hideMeaning && !st.revealed;
+    const forms = (v.forms || []).join(', ');
+    root.innerHTML = `
+      <div class="study-bar">
+        <span class="study-count"><b>${st.i + 1}</b> / ${st.order.length}</span>
+        <div class="study-progress"><i style="width:${((st.i + 1) / st.order.length) * 100}%"></i></div>
+        <label class="switch"><input type="checkbox" data-study="hide" ${ui.hideMeaning ? 'checked' : ''}><i></i>뜻 가리기</label>
+        <button class="btn sm ghost ${st.shuffled ? 'on' : ''}" data-study="shuffle" title="순서 섞기">${ICON.shuffle}섞기</button>
+      </div>
+      <div class="study-stage">
+        <button class="study-nav" data-study="prev" aria-label="이전" ${st.i === 0 ? 'disabled' : ''}>${ICON.prev}</button>
+        <div class="study-card t-${v.type} ${v.known ? 'known' : ''} ${dir > 0 ? 'in-right' : dir < 0 ? 'in-left' : ''}" data-study="flip">
+          <span class="chip t-${v.type}">${TYPES[v.type].label}</span>
+          <div class="sc-term">${esc(v.term)}</div>
+          ${v.reading ? `<div class="sc-reading">${esc(v.reading)}</div>` : ''}
+          <div class="sc-back ${hidden ? 'hidden' : ''}">
+            <div class="sc-meaning">${esc(v.meaning)}</div>
+            ${forms ? `<div class="sc-sub"><b>가사 속</b><span class="jp">${esc(forms)}</span></div>` : ''}
+            ${v.note ? `<div class="sc-sub"><b>메모</b>${esc(v.note)}</div>` : ''}
+          </div>
+          ${hidden ? '<div class="sc-tap">눌러서 뜻 보기</div>' : ''}
+        </div>
+        <button class="study-nav" data-study="next" aria-label="다음" ${st.i === st.order.length - 1 ? 'disabled' : ''}>${ICON.next}</button>
+      </div>
+      <div class="study-foot">
+        <button class="btn outline ${v.known ? 'on' : ''}" data-study="known">${ICON.check}${v.known ? '외움 해제' : '외웠어요'}</button>
+        <span class="study-keys">← → 이동 · Space 뜻 보기 · K 외움</span>
+        <span class="study-swipe">좌우로 밀어서 넘기기</span>
+      </div>`;
+  }
+
+  function go(d) {
+    const n = st.i + d;
+    if (n < 0 || n >= st.order.length) return;
+    st.i = n;
+    st.revealed = false;
+    draw(d);
+  }
+  function flip() {
+    if (!ui.hideMeaning) return;
+    st.revealed = !st.revealed;
+    draw();
+  }
+  function toggleKnown() {
+    const v = entry();
+    if (!v) return;
+    v.known = !v.known;
+    song.updatedAt = Date.now();
+    persist();
+    render(); // 뒤의 단어장 목록도 갱신 (카드 목록은 이번 세션 동안 그대로 유지)
+    draw();
+  }
+
+  root.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-study]');
+    if (!el) return;
+    const a = el.dataset.study;
+    if (a === 'prev') go(-1);
+    else if (a === 'next') go(1);
+    else if (a === 'flip') flip();
+    else if (a === 'known') toggleKnown();
+    else if (a === 'shuffle') {
+      const cur = st.order[st.i];
+      if (st.shuffled) st.order = base.map((v) => v.id);
+      else {
+        for (let k = st.order.length - 1; k > 0; k--) {
+          const j = Math.floor(Math.random() * (k + 1));
+          [st.order[k], st.order[j]] = [st.order[j], st.order[k]];
+        }
+      }
+      st.shuffled = !st.shuffled;
+      st.i = st.shuffled ? 0 : Math.max(0, st.order.indexOf(cur));
+      st.revealed = false;
+      draw();
+    }
+  });
+  root.addEventListener('change', (e) => {
+    if (e.target.dataset.study !== 'hide') return;
+    ui.hideMeaning = e.target.checked;
+    saveUI();
+    st.revealed = false;
+    render();
+    draw();
+  });
+
+  // 스와이프 (터치)
+  let sx = 0, sy = 0, swiping = false;
+  root.addEventListener('touchstart', (e) => {
+    const t = e.touches[0]; sx = t.clientX; sy = t.clientY; swiping = true;
+  }, { passive: true });
+  root.addEventListener('touchend', (e) => {
+    if (!swiping) return;
+    swiping = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      e.preventDefault();
+      go(dx < 0 ? 1 : -1);
+    }
+  });
+
+  // 키보드: 이 창이 맨 위에 있을 때만
+  const onKey = (e) => {
+    if (!m.isConnected) { document.removeEventListener('keydown', onKey); return; }
+    if (modalRoot.lastElementChild !== m) return;
+    if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+    else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); }
+    else if (e.key === 'k' || e.key === 'K') { e.preventDefault(); toggleKnown(); }
+  };
+  document.addEventListener('keydown', onKey);
+
+  draw();
 }
 
 function vocabCard(v, song, inLyrics) {
@@ -1151,6 +1293,7 @@ document.addEventListener('click', (e) => {
       if (entry) { entry.known = !entry.known; song.updatedAt = Date.now(); persist(); render(); }
       break;
     case 'bulk-edit': if (song) openBulkEdit(song); break;
+    case 'study': if (song) openStudy(song); break;
     case 'filter': ui.filter = el.dataset.type; saveUI(); render(); break;
     case 'reveal':
       if (el.closest('.hide-meaning')) el.classList.toggle('revealed');
