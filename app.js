@@ -468,7 +468,8 @@ async function acceptShare(sh) {
 async function login() {
   const { error } = await sb.auth.signInWithOAuth({
     provider: 'google',
-    options: { redirectTo: location.origin + location.pathname },
+    // 계정이 여러 개일 때 바꿀 수 있도록 매번 Google 계정 선택 화면을 띄운다
+    options: { redirectTo: location.origin + location.pathname, queryParams: { prompt: 'select_account' } },
   });
   if (error) toast('로그인 실패: ' + error.message, 'error');
 }
