@@ -121,6 +121,8 @@ const synced = new Map(); // 노래 id -> DB에 마지막으로 저장된 update
 let saveTimer = null;
 let saveChain = Promise.resolve();
 let syncState = 'idle';   // idle | saving | error
+// 저장된 로그인이 있으면 DB를 불러올 때까지 노래 주소를 목록으로 돌려보내지 않는다 (새로고침 대비)
+let restoring = !!sb && Object.keys(localStorage).some((k) => /^sb-.+-auth-token$/.test(k));
 
 function persist() {
   if (mode === 'cloud') {
@@ -222,7 +224,9 @@ async function enterCloud(s) {
   if (error) {
     toast('DB를 불러오지 못했어요: ' + dbErrorMessage(error), 'error');
     session = null;
+    restoring = false;
     renderAccount();
+    render();
     return;
   }
   const songs = data.map(fromRow);
@@ -238,6 +242,7 @@ async function enterCloud(s) {
     }
   }
   mode = 'cloud';
+  restoring = false;
   db = { version: 1, songs };
   synced.clear();
   for (const song of db.songs) synced.set(song.id, song.updatedAt);
@@ -699,6 +704,7 @@ function render() {
   const r = route();
   if (r.name === 'song') {
     const song = getSong(r.id);
+    if (!song && restoring) { app.innerHTML = '<div class="empty"><p>불러오는 중...</p></div>'; return; }
     if (!song) { location.hash = '#/'; return; }
     // 같은 노래를 다시 그릴 때는 단어장 스크롤 위치 유지
     const list = $('.vocab-list', app);
@@ -1755,6 +1761,9 @@ if (sb) {
         session = s;
       } else if (!s && mode === 'cloud') {
         leaveCloud();
+      } else if (!s && restoring) {
+        restoring = false; // 저장된 로그인이 만료됨
+        render();
       }
     }, 0);
   });
