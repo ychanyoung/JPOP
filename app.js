@@ -314,6 +314,46 @@ async function loadInbox() {
   renderAccount();
 }
 
+/** 전달에 가사가 들어 있는지 한눈에: 전부 / 없음 / 일부 */
+function lyricsLabel(list) {
+  const n = list.filter((s) => typeof s.lyrics === 'string' && s.lyrics.trim()).length;
+  if (!n) return '가사 없음';
+  return n === list.length ? '가사 포함' : `가사 ${n}곡 포함`;
+}
+
+/** 보낸 전달 중 아직 상대가 확인하지 않은 것 (취소할 수 있는 것) */
+async function loadSent(box) {
+  const { data, error } = await sb.from('shares')
+    .select('id, to_email, songs, created_at')
+    .eq('from_user', session.user.id).eq('status', 'pending')
+    .order('created_at', { ascending: false })
+    .limit(20);
+  if (error || !data?.length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.innerHTML = `
+    <div class="sent-head">확인 대기 중인 보낸 전달 ${data.length}건</div>
+    <ul class="sent-list">${data.map((sh) => {
+      const list = Array.isArray(sh.songs) ? sh.songs : [];
+      const names = list.slice(0, 2).map((s) => esc(String(s.title || ''))).join(', ');
+      return `
+      <li class="sent-item" data-sent="${esc(sh.id)}">
+        <div class="ib-main">
+          <div class="ib-from"><b>${esc(sh.to_email)}</b> 님에게 · ${new Date(sh.created_at).toLocaleString('ko-KR')}</div>
+          <div class="ib-meta"><span class="jp">${names}</span>${list.length > 2 ? ` 외 ${list.length - 2}곡` : ''} · ${lyricsLabel(list)}</div>
+        </div>
+        <button class="btn ghost" data-cancel-share>전달 취소</button>
+      </li>`;
+    }).join('')}</ul>`;
+}
+
+async function cancelShare(id) {
+  const { data, error } = await sb.rpc('cancel_share', { share_id: id });
+  if (error) { toast('취소하지 못했어요: ' + dbErrorMessage(error), 'error'); return false; }
+  if (!data) { toast('이미 상대가 받았거나 거절해서 취소할 수 없어요', 'error'); return true; }
+  toast('전달을 취소했어요');
+  return true;
+}
+
 /** 보낼 곡 한 개를 전달용으로 정리: 삭제된 단어는 빼고, 외움 표시는 받는 사람이 새로 시작하게 끈다 */
 function shareSnapshot(s, withLyrics) {
   return {
@@ -348,7 +388,8 @@ function openShare() {
       </div>
       <div class="form-error" id="share-err" hidden></div>
       <p class="hint">받는 사람이 이 사이트에 그 계정으로 로그인하면 [받은 단어장]에서 받기/거절을 고를 수 있어요.
-        보낸 뒤에 고친 내용은 전달되지 않습니다.</p>`,
+        보낸 뒤에 고친 내용은 전달되지 않습니다.</p>
+      <div class="sent-box" id="share-sent" hidden></div>`,
     footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" data-share-send>${ICON.send}<span></span></button>`,
   });
   const all = $('#share-all', m);
@@ -364,6 +405,16 @@ function openShare() {
   all.addEventListener('change', () => { boxes.forEach((b) => { b.checked = all.checked; }); sync(); });
   boxes.forEach((b) => b.addEventListener('change', sync));
   sync();
+
+  const sentBox = $('#share-sent', m);
+  loadSent(sentBox);
+  sentBox.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-cancel-share]');
+    if (!btn) return;
+    btn.disabled = true;
+    if (await cancelShare(btn.closest('[data-sent]').dataset.sent)) loadSent(sentBox);
+    else btn.disabled = false;
+  });
 
   sendBtn.addEventListener('click', async () => {
     const errBox = $('#share-err', m);
@@ -402,7 +453,7 @@ function openInbox() {
         <div class="ib-main">
           <div class="ib-from"><b>${esc(sh.from_email)}</b> 님이 보냄 · ${new Date(sh.created_at).toLocaleString('ko-KR')}</div>
           <div class="ib-songs jp">${names}${list.length > 3 ? ` 외 ${list.length - 3}곡` : ''}</div>
-          <div class="ib-meta">노래 ${list.length}곡 · 단어장 ${words}개</div>
+          <div class="ib-meta">노래 ${list.length}곡 · 단어장 ${words}개 · ${lyricsLabel(list)}</div>
         </div>
         <div class="ib-acts">
           <button class="btn ghost" data-ib="decline">거절</button>
@@ -429,15 +480,22 @@ function openInbox() {
   });
 }
 
+const CANCELED_MSG = '보낸 사람이 전달을 취소했어요';
+
 async function respondShare(sh, status) {
-  const { error } = await sb.from('shares')
-    .update({ status, responded_at: new Date().toISOString() }).eq('id', sh.id);
+  const { data, error } = await sb.from('shares')
+    .update({ status, responded_at: new Date().toISOString() }).eq('id', sh.id).select('id');
   if (error) { toast('처리하지 못했어요: ' + dbErrorMessage(error), 'error'); return false; }
+  // 대기 중일 때만 바뀌므로, 바뀐 줄이 없으면 그 사이에 보낸 사람이 취소한 것
+  if (!data?.length) { toast(CANCELED_MSG, 'error'); return true; }
   if (status === 'declined') toast('거절했어요');
   return true;
 }
 
 async function acceptShare(sh) {
+  // 창을 연 뒤에 보낸 사람이 취소했을 수 있으니 받기 직전에 다시 확인
+  const { data: cur } = await sb.from('shares').select('status').eq('id', sh.id).maybeSingle();
+  if (cur && cur.status !== 'pending') { toast(CANCELED_MSG, 'error'); return true; }
   const t = Date.now();
   // 다른 사람이 보낸 데이터이므로 normalizeSong으로 id, 종류 등을 다시 검사한다
   const incoming = (Array.isArray(sh.songs) ? sh.songs : [])

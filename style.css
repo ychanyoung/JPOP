@@ -119,6 +119,11 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .ib-songs { margin-top: 4px; font-weight: 700; font-size: 15px; }
 .ib-meta { margin-top: 2px; font-size: 13px; color: var(--text-2); }
 .ib-acts { display: flex; gap: 6px; flex-shrink: 0; }
+.sent-box { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.sent-head { font-size: 13px; font-weight: 700; color: var(--text-2); margin-bottom: 8px; }
+.sent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 30vh; overflow-y: auto; }
+.sent-item { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.sent-item .btn { flex-shrink: 0; }
 @media (max-width: 680px) {
   .share-btn .btn-label, .inbox-btn .btn-label { display: none; }
   .share-btn, .inbox-btn { padding: 0 10px; }
