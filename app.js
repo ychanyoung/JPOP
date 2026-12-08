@@ -31,6 +31,8 @@ const ICON = {
   text: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14"/></svg>',
+  send: '<svg viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>',
+  inbox: '<svg viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1z"/></svg>',
   cards: '<svg viewBox="0 0 24 24"><rect x="3" y="6" width="14" height="14" rx="2"/><path d="M7 3h12a2 2 0 0 1 2 2v12"/></svg>',
   prev: '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
   next: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
@@ -155,6 +157,7 @@ const fromRow = (r) => normalizeSong({
 });
 
 function dbErrorMessage(error) {
+  if (error.code === 'P0001') return error.message; // DB 제한 규칙(곡 수, 전달 횟수)이 보낸 안내문
   if (error.code === '42501') return '이 계정은 DB 사용이 허용되지 않았어요. SQL의 이메일 조건을 확인해 주세요.';
   if (error.code === '42P01' || error.code === 'PGRST205') return 'songs 테이블이 없어요. SQL을 먼저 실행해 주세요.';
   return error.message || String(error);
@@ -202,11 +205,13 @@ async function enterCloud(s) {
   setSync('idle');
   render();
   offerMigration();
+  loadInbox();
 }
 
 function leaveCloud() {
   mode = 'local';
   session = null;
+  inbox = [];
   synced.clear();
   db = loadDB();
   setSync('idle');
@@ -265,6 +270,8 @@ function renderAccount() {
   const email = session.user.email || '';
   const status = syncState === 'saving' ? '저장 중' : syncState === 'error' ? '저장 실패' : '저장됨';
   el.innerHTML = `
+    ${inbox.length ? `<button class="btn outline inbox-btn" data-action="inbox" title="받은 단어장">${ICON.inbox}<span class="btn-label">받은 단어장</span><span class="badge">${inbox.length}</span></button>` : ''}
+    <button class="btn ghost share-btn" data-action="share" title="다른 계정에 단어장 전달">${ICON.send}<span class="btn-label">전달</span></button>
     <span class="sync ${syncState}" title="${syncState === 'error' ? '눌러서 다시 저장' : 'DB에 자동 저장'}" ${syncState === 'error' ? 'data-action="retry-save"' : ''}>${status}</span>
     <button class="avatar" data-action="account-menu" title="${esc(email)}">${esc((email[0] || '?').toUpperCase())}</button>`;
 }
@@ -282,6 +289,180 @@ function openAccountMenu() {
     closeModal();
     await sb.auth.signOut();
   });
+}
+
+/* =========================================================
+ * 단어장 전달 (다른 Google 계정으로 보내기 / 받기)
+ *  - 보낼 때의 곡 묶음을 shares 테이블에 담아 두고, 받는 사람이 받기를 누르면 자기 단어장으로 복사
+ *  - 제한(계정당 200곡, 하루 10번)은 DB 규칙이 지킨다. 운영자 계정은 제한 없음
+ * ======================================================= */
+const OWNER_EMAIL = 'yooncy0511@gmail.com';
+const SONG_LIMIT = 200;
+const isOwner = () => (session?.user.email || '').toLowerCase() === OWNER_EMAIL;
+let inbox = [];
+
+async function loadInbox() {
+  if (mode !== 'cloud' || !session) return;
+  const me = (session.user.email || '').toLowerCase();
+  const { data, error } = await sb.from('shares')
+    .select('id, from_email, songs, created_at')
+    .eq('to_email', me).eq('status', 'pending')
+    .order('created_at', { ascending: false });
+  if (error) { console.warn('받은 단어장 불러오기 실패', error); return; }
+  inbox = data || [];
+  renderAccount();
+}
+
+/** 보낼 곡 한 개를 전달용으로 정리: 삭제된 단어는 빼고, 외움 표시는 받는 사람이 새로 시작하게 끈다 */
+function shareSnapshot(s, withLyrics) {
+  return {
+    title: s.title,
+    artist: s.artist,
+    lyrics: withLyrics ? s.lyrics : '',
+    youtube: s.youtube || '',
+    vocab: liveVocab(s).map(({ deletedAt, known, ...v }) => ({ ...v, known: false })),
+  };
+}
+
+function openShare() {
+  const songs = liveSongs().sort((a, b) => b.createdAt - a.createdAt);
+  if (!songs.length) { toast('전달할 노래가 없어요', 'error'); return; }
+  const m = openModal({
+    title: '단어장 전달',
+    size: 'wide',
+    body: `
+      <label class="field"><span>받는 사람 Google 이메일</span>
+        <input id="share-to" type="email" placeholder="예) friend@gmail.com" autocomplete="off" autofocus></label>
+      <div class="share-opts">
+        <label class="check"><input type="checkbox" id="share-lyrics" checked> 가사 포함</label>
+        <span class="hint">끄면 곡 정보와 단어장만 보냅니다.</span>
+      </div>
+      <div class="share-list">
+        <label class="share-row all"><input type="checkbox" id="share-all" checked>
+          <span class="sr-title">전체 선택</span><span class="sr-meta">${songs.length}곡</span></label>
+        ${songs.map((s) => `
+        <label class="share-row"><input type="checkbox" data-sid="${s.id}" checked>
+          <span class="sr-title jp">${esc(s.title)}</span>
+          <span class="sr-meta">${esc(s.artist)} · 단어장 ${liveVocab(s).length}개</span></label>`).join('')}
+      </div>
+      <div class="form-error" id="share-err" hidden></div>
+      <p class="hint">받는 사람이 이 사이트에 그 계정으로 로그인하면 [받은 단어장]에서 받기/거절을 고를 수 있어요.
+        보낸 뒤에 고친 내용은 전달되지 않습니다.</p>`,
+    footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" data-share-send>${ICON.send}<span></span></button>`,
+  });
+  const all = $('#share-all', m);
+  const boxes = $$('[data-sid]', m);
+  const sendBtn = $('[data-share-send]', m);
+  const sync = () => {
+    const n = boxes.filter((b) => b.checked).length;
+    all.checked = n === boxes.length;
+    all.indeterminate = n > 0 && n < boxes.length;
+    $('span', sendBtn).textContent = `${n}곡 전달`;
+    sendBtn.disabled = n === 0;
+  };
+  all.addEventListener('change', () => { boxes.forEach((b) => { b.checked = all.checked; }); sync(); });
+  boxes.forEach((b) => b.addEventListener('change', sync));
+  sync();
+
+  sendBtn.addEventListener('click', async () => {
+    const errBox = $('#share-err', m);
+    const to = $('#share-to', m).value.trim().toLowerCase();
+    const me = (session.user.email || '').toLowerCase();
+    const errors = [];
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) errors.push({ msg: '받는 사람 이메일을 확인해 주세요.' });
+    else if (to === me) errors.push({ msg: '내 계정에는 보낼 수 없어요.' });
+    if (errors.length) { showErrors(errBox, errors, '전달할 수 없어요'); return; }
+    const picked = new Set(boxes.filter((b) => b.checked).map((b) => b.dataset.sid));
+    const withLyrics = $('#share-lyrics', m).checked;
+    const payload = songs.filter((s) => picked.has(s.id)).map((s) => shareSnapshot(s, withLyrics));
+    sendBtn.disabled = true;
+    const { error } = await sb.from('shares').insert({ from_email: me, to_email: to, songs: payload });
+    if (error) {
+      sendBtn.disabled = false;
+      showErrors(errBox, [{ msg: dbErrorMessage(error) }], '전달하지 못했어요');
+      return;
+    }
+    closeModal();
+    toast(`${to}에게 ${payload.length}곡을 전달했어요`);
+  });
+}
+
+function openInbox() {
+  if (!inbox.length) { toast('받은 단어장이 없어요'); return; }
+  const m = openModal({
+    title: '받은 단어장',
+    size: 'wide',
+    body: `<ul class="inbox-list">${inbox.map((sh) => {
+      const list = Array.isArray(sh.songs) ? sh.songs : [];
+      const names = list.slice(0, 3).map((s) => esc(String(s.title || ''))).join(', ');
+      const words = list.reduce((n, s) => n + (Array.isArray(s.vocab) ? s.vocab.length : 0), 0);
+      return `
+      <li class="inbox-item" data-share="${esc(sh.id)}">
+        <div class="ib-main">
+          <div class="ib-from"><b>${esc(sh.from_email)}</b> 님이 보냄 · ${new Date(sh.created_at).toLocaleString('ko-KR')}</div>
+          <div class="ib-songs jp">${names}${list.length > 3 ? ` 외 ${list.length - 3}곡` : ''}</div>
+          <div class="ib-meta">노래 ${list.length}곡 · 단어장 ${words}개</div>
+        </div>
+        <div class="ib-acts">
+          <button class="btn ghost" data-ib="decline">거절</button>
+          <button class="btn primary" data-ib="accept">받기</button>
+        </div>
+      </li>`;
+    }).join('')}</ul>
+    <p class="hint">받기를 누르면 내 단어장에 새 노래로 추가됩니다. 모르는 사람이 보냈다면 거절하세요.</p>`,
+    footer: '<button class="btn primary" data-action="close-modal">닫기</button>',
+  });
+  $('.inbox-list', m).addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-ib]');
+    if (!btn) return;
+    const li = btn.closest('[data-share]');
+    const sh = inbox.find((x) => x.id === li.dataset.share);
+    if (!sh) return;
+    $$('button', li).forEach((b) => { b.disabled = true; });
+    const ok = btn.dataset.ib === 'accept' ? await acceptShare(sh) : await respondShare(sh, 'declined');
+    if (!ok) { $$('button', li).forEach((b) => { b.disabled = false; }); return; }
+    inbox = inbox.filter((x) => x.id !== sh.id);
+    renderAccount();
+    li.remove();
+    if (!inbox.length) closeModal();
+  });
+}
+
+async function respondShare(sh, status) {
+  const { error } = await sb.from('shares')
+    .update({ status, responded_at: new Date().toISOString() }).eq('id', sh.id);
+  if (error) { toast('처리하지 못했어요: ' + dbErrorMessage(error), 'error'); return false; }
+  if (status === 'declined') toast('거절했어요');
+  return true;
+}
+
+async function acceptShare(sh) {
+  const t = Date.now();
+  // 다른 사람이 보낸 데이터이므로 normalizeSong으로 id, 종류 등을 다시 검사한다
+  const incoming = (Array.isArray(sh.songs) ? sh.songs : [])
+    .filter((s) => s && typeof s === 'object')
+    .map((s, i) => normalizeSong({ ...s, id: uid(), createdAt: t + i, updatedAt: t, deletedAt: null }));
+  if (!incoming.length) return respondShare(sh, 'declined');
+  if (!isOwner() && liveSongs().length + incoming.length > SONG_LIMIT) {
+    toast(`곡은 계정당 ${SONG_LIMIT}곡까지예요. 지금 ${liveSongs().length}곡이라 ${incoming.length}곡을 더 받을 수 없어요`, 'error');
+    return false;
+  }
+  db.songs.push(...incoming);
+  clearTimeout(saveTimer);
+  saveChain = saveChain.then(cloudSave);
+  await saveChain;
+  if (syncState === 'error') {
+    // 저장이 안 됐으면 화면에서도 빼서 계속 재시도하지 않게 한다
+    const ids = new Set(incoming.map((s) => s.id));
+    db.songs = db.songs.filter((s) => !ids.has(s.id));
+    setSync('idle');
+    render();
+    return false;
+  }
+  render();
+  if (!(await respondShare(sh, 'accepted'))) return false;
+  toast(`${incoming.length}곡을 내 단어장에 추가했어요`);
+  return true;
 }
 
 async function login() {
@@ -1263,6 +1444,8 @@ document.addEventListener('click', (e) => {
     case 'close-modal': closeModal(); break;
     case 'login': login(); break;
     case 'account-menu': openAccountMenu(); break;
+    case 'share': openShare(); break;
+    case 'inbox': openInbox(); break;
     case 'retry-save': saveChain = saveChain.then(cloudSave); setSync('saving'); break;
     case 'play-yt': playYouTube(el); break;
     case 'guide': openGuide(); break;
