@@ -307,7 +307,8 @@ async function loadInbox() {
   const { data, error } = await sb.from('shares')
     .select('id, from_email, songs, created_at')
     .eq('to_email', me).eq('status', 'pending')
-    .order('created_at', { ascending: false });
+    .order('created_at', { ascending: false })
+    .limit(50);
   if (error) { console.warn('받은 단어장 불러오기 실패', error); return; }
   inbox = data || [];
   renderAccount();

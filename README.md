@@ -81,7 +81,7 @@ g | 〜ても | | ~해도, ~하더라도 | ても | 동사 て형 + も
 - 상단의 "저장됨 / 저장 중 / 저장 실패"로 상태를 알 수 있습니다. 저장 실패를 누르면 다시 시도합니다.
 - 처음 로그인할 때 이 브라우저에 저장해 둔 노래가 있으면 계정으로 옮길지 묻습니다.
 - **삭제해도 DB에는 남습니다.** 노래는 `deleted_at`, 단어장 항목은 `deletedAt`에 삭제 시각만 기록하고 화면에서 숨깁니다. DB 정책상 행을 진짜로 지우는 것도 불가능합니다.
-- 테이블과 권한 규칙은 [`supabase/schema.sql`](supabase/schema.sql)에 있습니다. 전달 기능과 제한은 [`supabase/002_share.sql`](supabase/002_share.sql)에 있습니다(순서대로 실행).
+- 테이블과 권한 규칙은 [`supabase/schema.sql`](supabase/schema.sql)에 있습니다. 전달 기능과 제한은 [`supabase/002_share.sql`](supabase/002_share.sql), [`supabase/003_share_hardening.sql`](supabase/003_share_hardening.sql)에 있습니다(순서대로 실행).
 - **단어장 전달:** 로그인 후 상단 [전달]에서 받는 사람 Google 이메일과 보낼 곡을 고릅니다(맨 위 전체 선택이 기본). 받는 사람은 그 계정으로 로그인해 [받은 단어장]에서 받기/거절을 고릅니다.
 - 모든 Google 계정이 각자 자기 단어장을 쓸 수 있고, 운영자 계정이 아니면 곡은 200곡, 전달은 하루 10번까지입니다(DB 규칙으로 제한).
 - 사이트에 들어 있는 publishable key는 공개용 값이고, 실제 보호는 RLS 정책(본인 + 허용한 이메일만)이 합니다.
