@@ -54,21 +54,44 @@ const pipeSafe = (s) => String(s ?? '').replace(/\|/g, '｜').replace(/[\r\n]+/g
  * - 원문의 빈 줄은 줄마다 들어간 간격일 수 있어서 무시
  */
 function cleanLyrics(text) {
+  return splitLyrics(text).lyrics;
+}
+
+/**
+ * 붙여넣은 가사를 일본어 줄과 한글 해석 줄로 나눈다.
+ * - 일본어 줄 뒤에 오는 한글 줄 중 마지막 줄을 그 줄의 해석으로 본다
+ *   (원문 / 발음 / 해석 순서든 원문 / 해석 순서든 해석이 마지막)
+ * - 결과의 lyrics와 translation은 줄 수가 같다 (빈 줄 위치도 같음)
+ */
+function splitLyrics(text) {
   const JP = /[぀-ヿ㐀-鿿ｦ-ﾟ]/;
   const HANGUL = /[가-힣ㄱ-ㆎ]/;
   const SECTION = /^(\[[^\]]*\]|[-–—~♪♬♩\s]+)$/;
   const out = [];
+  const tr = [];
   let gap = false;
   for (const raw of String(text || '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     if (SECTION.test(line)) { gap = true; continue; }
-    if (!JP.test(line) || HANGUL.test(line)) continue;
-    if (gap && out.length) out.push('');
+    const hasJp = JP.test(line);
+    const hasKo = HANGUL.test(line);
+    if (hasKo && !hasJp) {
+      if (out.length && out[out.length - 1]) tr[tr.length - 1] = line; // 마지막 한글 줄이 남는다
+      continue;
+    }
+    if (!hasJp || hasKo) continue;
+    if (gap && out.length) { out.push(''); tr.push(''); }
     gap = false;
     out.push(line);
+    tr.push('');
   }
-  return out.join('\n');
+  return { lyrics: out.join('\n'), translation: tr.some(Boolean) ? tr.join('\n') : '' };
+}
+
+/** 해석 줄 수가 가사와 맞는지 (끝의 빈 줄은 무시) */
+function lineCount(text) {
+  return String(text || '').replace(/\s+$/, '').split(/\r?\n/).length;
 }
 
 function coverStyle(seed) {
@@ -146,6 +169,7 @@ const toRow = (s) => ({
   title: s.title,
   artist: s.artist,
   lyrics: s.lyrics,
+  translation: s.translation || '',
   youtube: s.youtube || '',
   vocab: s.vocab,
   created_at: s.createdAt,
@@ -157,7 +181,7 @@ const toRow = (s) => ({
 // owner: 그 곡을 올린 계정 id. 다른 계정의 곡(= 운영자가 올린 전체 곡)은 읽기 전용으로 다룬다
 const fromRow = (r) => ({
   ...normalizeSong({
-    id: r.id, title: r.title, artist: r.artist, lyrics: r.lyrics, youtube: r.youtube, vocab: r.vocab,
+    id: r.id, title: r.title, artist: r.artist, lyrics: r.lyrics, translation: r.translation, youtube: r.youtube, vocab: r.vocab,
     createdAt: r.created_at, updatedAt: r.updated_at, deletedAt: r.deleted_at,
   }),
   isPublic: !!r.is_public,
@@ -404,6 +428,7 @@ function shareSnapshot(s, withLyrics) {
     title: s.title,
     artist: s.artist,
     lyrics: withLyrics ? s.lyrics : '',
+    translation: withLyrics ? (s.translation || '') : '',
     youtube: s.youtube || '',
     vocab: liveVocab(s).map(({ deletedAt, known, ...v }) => ({ ...v, known: false })),
   };
@@ -419,7 +444,7 @@ function openShare() {
       <label class="field"><span>받는 사람 Google 이메일</span>
         <input id="share-to" type="email" placeholder="예) friend@gmail.com" autocomplete="off" autofocus></label>
       <div class="share-opts">
-        <label class="check"><input type="checkbox" id="share-lyrics" checked> 가사 포함</label>
+        <label class="check"><input type="checkbox" id="share-lyrics" checked> 가사와 해석 포함</label>
         <span class="hint">끄면 곡 정보와 단어장만 보냅니다.</span>
       </div>
       <div class="share-list">
@@ -579,13 +604,13 @@ async function login() {
 }
 
 const ui = Object.assign(
-  { filter: 'all', hideMeaning: false, hideKnown: false, highlight: true, query: '' },
+  { filter: 'all', hideMeaning: false, hideKnown: false, highlight: true, showTr: true, hideTr: false, query: '' },
   (() => { try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch { return {}; } })(),
   { query: '' }
 );
 const saveUI = () => {
-  const { filter, hideMeaning, hideKnown, highlight } = ui;
-  localStorage.setItem(UI_KEY, JSON.stringify({ filter, hideMeaning, hideKnown, highlight }));
+  const { filter, hideMeaning, hideKnown, highlight, showTr, hideTr } = ui;
+  localStorage.setItem(UI_KEY, JSON.stringify({ filter, hideMeaning, hideKnown, highlight, showTr, hideTr }));
 };
 
 // 삭제는 deletedAt(ms)만 기록하고 데이터는 남긴다. 화면에는 삭제 안 된 것만 보여 준다.
@@ -665,12 +690,17 @@ function buildMatcher(vocab) {
   return { re: new RegExp(pattern, 'g'), map };
 }
 
-function renderLyrics(lyrics, vocab) {
+function renderLyrics(lyrics, vocab, translation = '') {
   const m = buildMatcher(vocab);
   const found = new Set();
-  const html = String(lyrics || '').split(/\r?\n/).map((line) => {
+  const trLines = String(translation || '').split(/\r?\n/);
+  const trHtml = (i) => {
+    const t = (trLines[i] || '').trim();
+    return t ? `<p class="ly-tr" data-action="reveal-tr">${esc(t)}</p>` : '';
+  };
+  const html = String(lyrics || '').split(/\r?\n/).map((line, i) => {
     if (!line.trim()) return '<div class="ly-gap"></div>';
-    if (!m) return `<p class="ly">${esc(line)}</p>`;
+    if (!m) return `<p class="ly">${esc(line)}</p>${trHtml(i)}`;
     let out = '';
     let last = 0;
     m.re.lastIndex = 0;
@@ -684,7 +714,7 @@ function renderLyrics(lyrics, vocab) {
       last = mt.index + mt[0].length;
     }
     out += esc(line.slice(last));
-    return `<p class="ly">${out}</p>`;
+    return `<p class="ly">${out}</p>${trHtml(i)}`;
   }).join('');
   return { html, found };
 }
@@ -838,7 +868,8 @@ function renderHome() {
 function renderSong(song) {
   document.title = `${song.title} - JPOP 단어장`;
   const vocab = liveVocab(song);
-  const { html: lyricsHtml, found } = renderLyrics(song.lyrics, vocab);
+  const { html: lyricsHtml, found } = renderLyrics(song.lyrics, vocab, song.translation);
+  const hasTr = !!(song.translation || '').trim();
   const c = countTypes(vocab);
   const filtered = vocab.filter((v) =>
     (ui.filter === 'all' || v.type === ui.filter) && !(ui.hideKnown && v.known));
@@ -875,9 +906,13 @@ function renderSong(song) {
       <article class="panel">
         <div class="panel-head">
           <h2>가사</h2>
-          <label class="switch"><input type="checkbox" data-toggle="highlight" ${ui.highlight ? 'checked' : ''}><i></i>단어 하이라이트</label>
+          <div class="ly-switches">
+            ${hasTr ? `<label class="switch"><input type="checkbox" data-toggle="showTr" ${ui.showTr ? 'checked' : ''}><i></i>해석 보기</label>
+            ${ui.showTr ? `<label class="switch"><input type="checkbox" data-toggle="hideTr" ${ui.hideTr ? 'checked' : ''}><i></i>해석 가리기</label>` : ''}` : ''}
+            <label class="switch"><input type="checkbox" data-toggle="highlight" ${ui.highlight ? 'checked' : ''}><i></i>단어 하이라이트</label>
+          </div>
         </div>
-        <div class="lyrics ${ui.highlight ? '' : 'plain'}">${lyricsHtml}</div>
+        <div class="lyrics ${ui.highlight ? '' : 'plain'} ${hasTr && ui.showTr ? (ui.hideTr ? 'hide-tr' : '') : 'no-tr'}">${lyricsHtml}</div>
       </article>
 
       <aside class="panel vocab-panel ${ui.hideMeaning ? 'hide-meaning' : ''}">
@@ -1176,7 +1211,7 @@ function showErrors(box, errors, title) {
 /* ---------- 노래 추가 / 수정 ---------- */
 function openSongForm(song, opts = {}) {
   const isNew = !song;
-  const s = song || { title: '', artist: '', lyrics: '', youtube: '', isPublic: !!opts.isPublic };
+  const s = song || { title: '', artist: '', lyrics: '', translation: '', youtube: '', isPublic: !!opts.isPublic };
   const m = openModal({
     title: isNew ? (s.isPublic ? '전체 곡 추가' : '노래 추가') : '곡 정보 / 가사 수정',
     size: 'wide',
@@ -1188,9 +1223,11 @@ function openSongForm(song, opts = {}) {
         </div>
         <label class="field"><span>가사 전체 <em>*</em></span><textarea name="lyrics" rows="14" class="jp" placeholder="가사를 줄 단위로 붙여넣으세요. 빈 줄은 절 구분으로 표시됩니다.">${esc(s.lyrics)}</textarea>
           <div class="lyrics-tools">
-            <button type="button" class="btn sm outline" data-clean-lyrics>일본어 가사만 남기기</button>
-            <span class="hint">한글 발음·번역 줄, [Chorus] 같은 표시, 출처 줄을 지우고 일본어 줄만 남깁니다.</span>
+            <button type="button" class="btn sm outline" data-clean-lyrics>가사와 해석 나누기</button>
+            <span class="hint">번역이 섞인 가사를 붙여넣고 누르면 일본어 줄은 가사로, 그 아래 한글 줄은 해석 칸으로 옮깁니다. 발음 줄과 [Chorus] 같은 표시는 지웁니다.</span>
           </div></label>
+        <label class="field"><span>한글 해석<small>선택</small></span><textarea name="translation" rows="8" placeholder="가사 한 줄에 해석 한 줄. 빈 줄 위치도 가사와 같게 맞춰 주세요.">${esc(s.translation || '')}</textarea>
+          <span class="hint" data-tr-count></span></label>
         ${isOwner() ? `
         <label class="check public-check"><input type="checkbox" name="isPublic" ${s.isPublic ? 'checked' : ''}>
           전체 곡으로 올리기 <span class="hint">켜면 로그인한 모든 계정의 [전체 곡]에 보여요. 끄면 나만 봅니다.</span></label>` : ''}
@@ -1206,15 +1243,35 @@ function openSongForm(song, opts = {}) {
     footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" type="submit" form="song-form">${isNew ? '추가하기' : '저장'}</button>`,
   });
 
+  const form = $('#song-form', m);
+  // 해석 줄 수가 가사와 다르면 알려 준다 (저장은 막지 않음)
+  const trCount = $('[data-tr-count]', m);
+  const checkTr = () => {
+    const tr = form.translation.value;
+    if (!tr.trim()) { trCount.textContent = ''; trCount.classList.remove('warn'); return; }
+    const a = lineCount(form.lyrics.value);
+    const b = lineCount(tr);
+    trCount.textContent = a === b ? `가사 ${a}줄 · 해석 ${b}줄` : `가사 ${a}줄 · 해석 ${b}줄. 줄 수가 달라서 해석이 어긋나 보일 수 있어요`;
+    trCount.classList.toggle('warn', a !== b);
+  };
+  form.lyrics.addEventListener('input', checkTr);
+  form.translation.addEventListener('input', checkTr);
+  checkTr();
+
   $('[data-clean-lyrics]', m).addEventListener('click', () => {
-    const ta = $('#song-form', m).lyrics;
-    const before = ta.value;
-    const after = cleanLyrics(before);
+    const before = form.lyrics.value;
+    const { lyrics: after, translation } = splitLyrics(before);
     if (!after.trim()) { toast('일본어 줄을 찾지 못했어요', 'error'); return; }
-    if (after === before.trim()) { toast('정리할 부분이 없어요'); return; }
-    ta.value = after;
+    if (after === before.trim() && !translation) { toast('정리할 부분이 없어요'); return; }
+    form.lyrics.value = after;
     const count = (t) => t.split(/\r?\n/).filter((l) => l.trim()).length;
-    toast(`${count(before) - count(after)}줄을 지우고 ${count(after)}줄을 남겼어요`);
+    if (translation) {
+      form.translation.value = translation;
+      toast(`가사 ${count(after)}줄, 해석 ${count(translation)}줄로 나눴어요`);
+    } else {
+      toast(`${count(before) - count(after)}줄을 지우고 ${count(after)}줄을 남겼어요`);
+    }
+    checkTr();
   });
 
   $('#song-form', m).addEventListener('submit', (e) => {
@@ -1223,6 +1280,7 @@ function openSongForm(song, opts = {}) {
     const title = f.title.value.trim();
     const artist = f.artist.value.trim();
     const lyrics = f.lyrics.value.replace(/\s+$/, '');
+    const translation = f.translation.value.trim() ? f.translation.value.replace(/\s+$/, '') : '';
     const youtube = f.youtube.value.trim();
     const isPublic = isOwner() && !!(f.isPublic && f.isPublic.checked);
     const errBox = $('.form-error', f);
@@ -1241,14 +1299,14 @@ function openSongForm(song, opts = {}) {
 
     const t = Date.now();
     if (isNew) {
-      const ns = { id: uid(), title, artist, lyrics, youtube, vocab, isPublic, createdAt: t, updatedAt: t };
+      const ns = { id: uid(), title, artist, lyrics, translation, youtube, vocab, isPublic, createdAt: t, updatedAt: t };
       db.songs.push(ns);
       if (!persist()) { db.songs.pop(); return; }
       closeModal();
       toast(isPublic ? '전체 곡에 올렸어요' : '노래를 추가했어요');
       location.hash = `#/song/${ns.id}`;
     } else {
-      Object.assign(song, { title, artist, lyrics, youtube, updatedAt: t });
+      Object.assign(song, { title, artist, lyrics, translation, youtube, updatedAt: t });
       if (isOwner()) song.isPublic = isPublic;
       persist();
       closeModal();
@@ -1502,6 +1560,7 @@ function normalizeSong(s) {
     title: String(s.title || '').trim() || '(제목 없음)',
     artist: String(s.artist || '').trim() || '(가수 없음)',
     lyrics: String(s.lyrics || ''),
+    translation: String(s.translation || ''),
     youtube: String(s.youtube || ''),
     createdAt: Number(s.createdAt) || t,
     updatedAt: Number(s.updatedAt) || t,
@@ -1637,6 +1696,9 @@ document.addEventListener('click', (e) => {
     case 'filter': ui.filter = el.dataset.type; saveUI(); render(); break;
     case 'reveal':
       if (el.closest('.hide-meaning')) el.classList.toggle('revealed');
+      break;
+    case 'reveal-tr':
+      if (el.closest('.hide-tr')) el.classList.toggle('revealed');
       break;
   }
 });

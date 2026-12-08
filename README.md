@@ -81,8 +81,9 @@ g | 〜ても | | ~해도, ~하더라도 | ても | 동사 て형 + も
 - 상단의 "저장됨 / 저장 중 / 저장 실패"로 상태를 알 수 있습니다. 저장 실패를 누르면 다시 시도합니다.
 - 처음 로그인할 때 이 브라우저에 저장해 둔 노래가 있으면 계정으로 옮길지 묻습니다.
 - **삭제해도 DB에는 남습니다.** 노래는 `deleted_at`, 단어장 항목은 `deletedAt`에 삭제 시각만 기록하고 화면에서 숨깁니다. DB 정책상 행을 진짜로 지우는 것도 불가능합니다.
-- 테이블과 권한 규칙은 [`supabase/schema.sql`](supabase/schema.sql)에 있습니다. 전달 기능과 제한은 [`supabase/002_share.sql`](supabase/002_share.sql), [`supabase/003_share_hardening.sql`](supabase/003_share_hardening.sql), [`supabase/004_share_locks.sql`](supabase/004_share_locks.sql), [`supabase/005_share_cancel.sql`](supabase/005_share_cancel.sql), 전체 곡은 [`supabase/006_public_songs.sql`](supabase/006_public_songs.sql)에 있습니다(순서대로 실행).
+- 테이블과 권한 규칙은 [`supabase/schema.sql`](supabase/schema.sql)에 있습니다. 전달 기능과 제한은 [`supabase/002_share.sql`](supabase/002_share.sql), [`supabase/003_share_hardening.sql`](supabase/003_share_hardening.sql), [`supabase/004_share_locks.sql`](supabase/004_share_locks.sql), [`supabase/005_share_cancel.sql`](supabase/005_share_cancel.sql), 전체 곡은 [`supabase/006_public_songs.sql`](supabase/006_public_songs.sql), 가사 해석은 [`supabase/007_translation.sql`](supabase/007_translation.sql)에 있습니다(순서대로 실행).
 - **단어장 전달:** 로그인 후 상단 [전달]에서 받는 사람 Google 이메일과 보낼 곡을 고릅니다(맨 위 전체 선택이 기본). 받는 사람은 그 계정으로 로그인해 [받은 단어장]에서 받기/거절을 고릅니다. 상대가 확인하기 전이면 [전달] 창 아래에서 취소할 수 있습니다.
+- **한글 해석:** 노래 추가/수정 창의 [한글 해석] 칸에 가사 한 줄당 해석 한 줄을 넣으면 일본어 줄 밑에 표시됩니다. 번역이 섞인 가사를 붙여넣고 [가사와 해석 나누기]를 누르면 자동으로 나눠 줍니다(일본어 줄 뒤 마지막 한글 줄을 해석으로 봄). 가사 패널의 [해석 보기], [해석 가리기]로 켜고 끄거나 줄마다 눌러 확인할 수 있습니다.
 - **전체 곡:** 운영자 계정이 [전체 곡 추가]로 올린 곡은 로그인한 모든 계정의 목록 위쪽 [전체 곡]에 보입니다. 다른 계정은 읽기 전용으로 보고, 외움 표시는 계정마다 따로 저장되며, [내 노래로 담기]로 복사하면 직접 고칠 수 있습니다.
 - 모든 Google 계정이 각자 자기 단어장을 쓸 수 있고, 운영자 계정이 아니면 곡은 200곡, 전달은 하루 10번까지입니다(DB 규칙으로 제한).
 - 사이트에 들어 있는 publishable key는 공개용 값이고, 실제 보호는 RLS 정책(본인 + 허용한 이메일만)이 합니다.

@@ -288,6 +288,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .lyrics { padding: 22px 28px 32px; font-family: var(--font-jp); font-size: 17px; line-height: 2.1; }
 .ly { margin: 0; }
 .ly-gap { height: 1.2em; }
+/* 한글 해석: 일본어 줄 바로 아래 작은 회색 글씨 */
+.ly-tr { margin: -2px 0 10px; font-family: var(--font); font-size: 14px; line-height: 1.6; color: var(--text-3); }
+.lyrics.no-tr .ly-tr { display: none; }
+.lyrics.hide-tr .ly-tr { position: relative; cursor: pointer; color: transparent; background: var(--bg-soft); border-radius: 6px; width: fit-content; min-width: 72px; max-width: 100%; user-select: none; }
+.lyrics.hide-tr .ly-tr::before { content: '해석 보기'; position: absolute; left: 8px; color: var(--text-3); font-size: 12px; }
+.lyrics.hide-tr .ly-tr.revealed { color: var(--text-3); background: none; user-select: auto; }
+.lyrics.hide-tr .ly-tr.revealed::before { content: none; }
+.ly-switches { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: flex-end; }
+[data-tr-count].warn { color: var(--danger, #d33); }
 .hl {
   position: relative; background: transparent; color: inherit; cursor: pointer;
   border-radius: 4px; padding: 1px 2px; margin: 0 -2px;
