@@ -1,0 +1,1055 @@
+(() => {
+'use strict';
+
+/* =========================================================
+ * 상수 / 유틸
+ * ======================================================= */
+const STORAGE_KEY = 'jpop-vocab:v1';
+const UI_KEY = 'jpop-vocab:ui';
+
+const TYPES = {
+  word:    { label: '단어',   aliases: ['단어', 'w', 'word'] },
+  idiom:   { label: '관용구', aliases: ['관용구', 'i', 'idiom'] },
+  phrase:  { label: '표현',   aliases: ['표현', 'p', 'phrase'] },
+  grammar: { label: '문법',   aliases: ['문법', 'g', 'grammar'] },
+};
+const TYPE_KEYS = Object.keys(TYPES);
+const TYPE_ALIAS = {};
+for (const k of TYPE_KEYS) for (const a of TYPES[k].aliases) TYPE_ALIAS[a.toLowerCase()] = k;
+
+const FORMAT_HEADER = '# 종류 | 표기 | 읽기 | 뜻 | 가사 속 형태 | 메모';
+
+const ICON = {
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="m14 6 4 4"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+  chev: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z"/></svg>',
+  text: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
+  down: '<svg viewBox="0 0 24 24"><path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14"/></svg>',
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const fmtDate = (t) => { const d = new Date(t); return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`; };
+const pipeSafe = (s) => String(s ?? '').replace(/\|/g, '｜').replace(/[\r\n]+/g, ' ').trim();
+
+/**
+ * 번역·발음이 섞인 가사에서 일본어 줄만 남긴다.
+ * - 가나/한자가 있고 한글이 없는 줄만 유지
+ * - [Chorus], -, ♬ 같은 구역 표시는 절 구분(빈 줄)으로 바꿈
+ * - 원문의 빈 줄은 줄마다 들어간 간격일 수 있어서 무시
+ */
+function cleanLyrics(text) {
+  const JP = /[぀-ヿ㐀-鿿ｦ-ﾟ]/;
+  const HANGUL = /[가-힣ㄱ-ㆎ]/;
+  const SECTION = /^(\[[^\]]*\]|[-–—~♪♬♩\s]+)$/;
+  const out = [];
+  let gap = false;
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (SECTION.test(line)) { gap = true; continue; }
+    if (!JP.test(line) || HANGUL.test(line)) continue;
+    if (gap && out.length) out.push('');
+    gap = false;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function coverStyle(seed) {
+  let h = 0;
+  for (const ch of String(seed)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  const a = h % 360, b = (a + 40 + (h >> 9) % 60) % 360;
+  return `background:linear-gradient(135deg,hsl(${a} 78% 66%),hsl(${b} 72% 54%))`;
+}
+function coverHtml(song, cls = '') {
+  const ch = [...(song.title || '?').trim()][0] || '?';
+  return `<div class="cover ${cls}" style="${coverStyle(song.title + song.artist)}">${esc(ch)}</div>`;
+}
+
+/* =========================================================
+ * 저장소 (localStorage)
+ * ======================================================= */
+function loadDB() {
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (!raw) return { version: 1, songs: [] };
+  try {
+    const d = JSON.parse(raw);
+    if (!d || !Array.isArray(d.songs)) throw new Error('bad shape');
+    return d;
+  } catch (e) {
+    // 깨진 데이터는 덮어쓰기 전에 따로 보관
+    localStorage.setItem(`${STORAGE_KEY}:corrupt:${Date.now()}`, raw);
+    console.error('저장 데이터 파싱 실패, 별도 키에 보관함', e);
+    return { version: 1, songs: [] };
+  }
+}
+let db = loadDB();
+
+function persist() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    return true;
+  } catch (e) {
+    toast('저장 실패: ' + e.message, 'error');
+    return false;
+  }
+}
+
+const ui = Object.assign(
+  { filter: 'all', hideMeaning: false, hideKnown: false, highlight: true, query: '' },
+  (() => { try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch { return {}; } })(),
+  { query: '' }
+);
+const saveUI = () => {
+  const { filter, hideMeaning, hideKnown, highlight } = ui;
+  localStorage.setItem(UI_KEY, JSON.stringify({ filter, hideMeaning, hideKnown, highlight }));
+};
+
+const getSong = (id) => db.songs.find((s) => s.id === id);
+
+/* =========================================================
+ * 단어장 텍스트 규격 파싱 / 직렬화
+ *   종류 | 표기 | 읽기 | 뜻 | 가사 속 형태 | 메모
+ * ======================================================= */
+function splitForms(s) {
+  return String(s || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+}
+
+function parseVocab(text, prev = []) {
+  const entries = [];
+  const errors = [];
+  const prevMap = new Map(prev.map((v) => [v.type + '\u0000' + v.term, v]));
+
+  String(text || '').split(/\r?\n/).forEach((line, i) => {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) return;
+    const n = i + 1;
+    const cells = t.split('|').map((c) => c.trim());
+    if (cells.length > 6) {
+      errors.push({ line: n, msg: '칸이 6개를 넘습니다. 내용 안에 | 를 쓰려면 전각 ｜ 를 쓰세요.' });
+      return;
+    }
+    const [typeRaw = '', term = '', reading = '', meaning = '', formsRaw = '', note = ''] = cells;
+    const type = TYPE_ALIAS[typeRaw.toLowerCase()];
+    if (!type) {
+      errors.push({ line: n, msg: `종류 "${typeRaw}" 를 알 수 없습니다. 단어 / 관용구 / 표현 / 문법 (또는 w / i / p / g)` });
+      return;
+    }
+    if (!term) { errors.push({ line: n, msg: '표기(2번째 칸)가 비어 있습니다.' }); return; }
+    if (!meaning) { errors.push({ line: n, msg: '뜻(4번째 칸)이 비어 있습니다.' }); return; }
+
+    const old = prevMap.get(type + '\u0000' + term);
+    entries.push({
+      id: old ? old.id : uid(),
+      type, term, reading, meaning,
+      forms: splitForms(formsRaw),
+      note,
+      known: old ? !!old.known : false,
+    });
+  });
+  return { entries, errors };
+}
+
+function serializeVocab(list) {
+  const lines = [FORMAT_HEADER];
+  for (const v of list) {
+    const cells = [TYPES[v.type].label, v.term, v.reading || '', v.meaning, (v.forms || []).join(', '), v.note || ''];
+    while (cells.length > 4 && !cells[cells.length - 1]) cells.pop();
+    lines.push(cells.join(' | '));
+  }
+  return lines.join('\n');
+}
+
+/* =========================================================
+ * 가사 하이라이트
+ * ======================================================= */
+const stripTilde = (s) => s.replace(/^[〜～~]+|[〜～~]+$/g, '').trim();
+
+function buildMatcher(vocab) {
+  const map = new Map();
+  for (const v of vocab) {
+    const forms = (v.forms && v.forms.length ? v.forms : [v.term]).map(stripTilde).filter(Boolean);
+    for (const f of forms) if (!map.has(f)) map.set(f, v);
+  }
+  if (!map.size) return null;
+  const pattern = [...map.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  return { re: new RegExp(pattern, 'g'), map };
+}
+
+function renderLyrics(lyrics, vocab) {
+  const m = buildMatcher(vocab);
+  const found = new Set();
+  const html = String(lyrics || '').split(/\r?\n/).map((line) => {
+    if (!line.trim()) return '<div class="ly-gap"></div>';
+    if (!m) return `<p class="ly">${esc(line)}</p>`;
+    let out = '';
+    let last = 0;
+    m.re.lastIndex = 0;
+    let mt;
+    while ((mt = m.re.exec(line))) {
+      const v = m.map.get(mt[0]);
+      found.add(v.id);
+      const tip = v.reading ? `${v.reading}\n${v.meaning}` : v.meaning;
+      out += esc(line.slice(last, mt.index));
+      out += `<mark class="hl t-${v.type}" data-vid="${v.id}" data-tip="${esc(tip)}">${esc(mt[0])}</mark>`;
+      last = mt.index + mt[0].length;
+    }
+    out += esc(line.slice(last));
+    return `<p class="ly">${out}</p>`;
+  }).join('');
+  return { html, found };
+}
+
+/* =========================================================
+ * 렌더링
+ * ======================================================= */
+const app = $('#app');
+
+function route() {
+  const m = location.hash.match(/^#\/song\/([\w-]+)/);
+  return m ? { name: 'song', id: m[1] } : { name: 'home' };
+}
+
+let lastRendered = '';
+function render() {
+  const r = route();
+  if (r.name === 'song') {
+    const song = getSong(r.id);
+    if (!song) { location.hash = '#/'; return; }
+    // 같은 노래를 다시 그릴 때는 단어장 스크롤 위치 유지
+    const list = $('.vocab-list', app);
+    const keep = lastRendered === song.id && list ? list.scrollTop : 0;
+    renderSong(song);
+    lastRendered = song.id;
+    const nl = $('.vocab-list', app);
+    if (nl && keep) nl.scrollTop = keep;
+  } else {
+    lastRendered = '';
+    renderHome();
+  }
+}
+
+function countTypes(vocab) {
+  const c = { word: 0, idiom: 0, phrase: 0, grammar: 0 };
+  for (const v of vocab) c[v.type]++;
+  return c;
+}
+
+function typeChips(vocab) {
+  if (!vocab.length) return '<span class="chip none">단어장 비어 있음</span>';
+  const c = countTypes(vocab);
+  return TYPE_KEYS.filter((k) => c[k]).map((k) => `<span class="chip t-${k}">${TYPES[k].label} ${c[k]}</span>`).join('');
+}
+
+// 좁은 화면에서는 상단바의 '입력 규격', '백업'이 숨겨지므로 홈 제목 옆에 표시
+const MOBILE_MENU = '<div class="mobile-only"><button class="btn sm outline" data-action="guide">입력 규격</button><button class="btn sm outline" data-action="backup">백업</button></div>';
+
+function renderHome() {
+  document.title = 'JPOP 단어장';
+  const q = ui.query.trim().toLowerCase();
+  const songs = [...db.songs].sort((a, b) => b.createdAt - a.createdAt);
+
+  if (!db.songs.length) {
+    app.innerHTML = `
+      <div class="page-head"><div><h1>내 노래</h1></div>${MOBILE_MENU}</div>
+      <div class="empty">
+        <h2>아직 추가한 노래가 없어요</h2>
+        <p>노래 제목, 가수, 가사를 넣고 단어장을 만들어 보세요.</p>
+        <div class="btns">
+          <button class="btn primary" data-action="add-song">${ICON.plus}노래 추가</button>
+          <button class="btn outline" data-action="sample-song">예시 곡으로 둘러보기</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const all = db.songs.flatMap((s) => s.vocab);
+  const c = countTypes(all);
+  const known = all.filter((v) => v.known).length;
+
+  const match = (s) => !q || s.title.toLowerCase().includes(q) || s.artist.toLowerCase().includes(q);
+  const list = songs.filter(match);
+
+  let vocabHits = [];
+  if (q) {
+    for (const s of songs) {
+      for (const v of s.vocab) {
+        const hay = [v.term, v.reading, v.meaning, v.note, ...(v.forms || [])].join('\n').toLowerCase();
+        if (hay.includes(q)) vocabHits.push({ s, v });
+      }
+    }
+  }
+
+  app.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1>${q ? '검색 결과' : '내 노래'}</h1>
+        <p class="muted">${q ? `"${esc(ui.query)}" · 노래 ${list.length}곡 · 단어장 ${vocabHits.length}개` : `${db.songs.length}곡`}</p>
+      </div>
+      ${MOBILE_MENU}
+    </div>
+    ${q ? '' : `
+    <div class="stat-row">
+      <div class="stat"><b>${all.length}</b><span>전체<span class="stat-extra"> 항목 · 외움 ${known}</span></span></div>
+      ${TYPE_KEYS.map((k) => `<div class="stat"><b>${c[k]}</b><span><i class="dot" style="background:var(--t-${k})"></i>${TYPES[k].label}</span></div>`).join('')}
+    </div>`}
+    ${list.length ? `
+    <div class="chart">
+      <div class="chart-head"><span style="text-align:center">#</span><span>곡 정보</span><span>단어장</span><span>추가일</span><span></span></div>
+      ${list.map((s, i) => `
+        <a class="song-row" href="#/song/${s.id}">
+          <span class="idx">${String(i + 1).padStart(2, '0')}</span>
+          <div class="song-main">
+            ${coverHtml(s)}
+            <div class="song-text"><b>${esc(s.title)}</b><span>${esc(s.artist)}</span></div>
+          </div>
+          <div class="chips">${typeChips(s.vocab)}</div>
+          <span class="date">${fmtDate(s.createdAt)}</span>
+          <span class="chev">${ICON.chev}</span>
+        </a>`).join('')}
+    </div>` : (q ? '' : '')}
+    ${q && vocabHits.length ? `
+      <h2 class="section-title">단어장에서 찾음</h2>
+      <div class="result-list">
+        ${vocabHits.map(({ s, v }) => `
+          <a class="result" href="#/song/${s.id}" data-focus="${v.id}">
+            <div><span class="r-term">${esc(v.term)}</span>${v.reading ? `<span class="r-reading">${esc(v.reading)}</span>` : ''}</div>
+            <div class="r-meaning">${esc(v.meaning)}</div>
+            <div class="r-song"><span class="chip t-${v.type}">${TYPES[v.type].label}</span>${esc(s.title)} · ${esc(s.artist)}</div>
+          </a>`).join('')}
+      </div>` : ''}
+    ${q && !list.length && !vocabHits.length ? '<div class="empty"><h2>검색 결과가 없어요</h2><p>다른 검색어를 입력해 보세요.</p></div>' : ''}
+  `;
+}
+
+function renderSong(song) {
+  document.title = `${song.title} - JPOP 단어장`;
+  const { html: lyricsHtml, found } = renderLyrics(song.lyrics, song.vocab);
+  const c = countTypes(song.vocab);
+  const filtered = song.vocab.filter((v) =>
+    (ui.filter === 'all' || v.type === ui.filter) && !(ui.hideKnown && v.known));
+  const yt = parseYouTube(song.youtube);
+
+  const metaHtml = `
+        <span class="eyebrow">SONG</span>
+        <h1>${esc(song.title)}</h1>
+        <p class="artist">${esc(song.artist)}</p>
+        <div class="chips">${typeChips(song.vocab)}</div>
+        <div class="hero-actions">
+          <button class="btn outline" data-action="edit-song" data-id="${song.id}">${ICON.edit}곡 정보 / 가사 수정</button>
+          <button class="btn danger" data-action="delete-song" data-id="${song.id}">${ICON.trash}노래 삭제</button>
+        </div>`;
+
+  const playerHtml = yt ? `
+      <div class="hero-player" data-yt="${yt.id}">
+        <div class="yt-frame">
+          <button class="yt-facade" data-action="play-yt" data-yt="${yt.id}" data-start="${yt.start}"
+            style="background-image:url('https://i.ytimg.com/vi/${yt.id}/hqdefault.jpg')" aria-label="노래 재생">
+            <span class="yt-play">${ICON.play}</span>
+            ${EMBED_BLOCKED ? '<span class="yt-badge">새 창에서 재생</span>' : ''}
+          </button>
+        </div>
+        ${EMBED_BLOCKED ? '' : `<a class="yt-out" href="${esc(song.youtube)}" target="_blank" rel="noopener noreferrer">재생이 안 되면 YouTube에서 열기</a>`}
+      </div>` : '';
+
+  const gridHtml = `
+    <div class="song-grid">
+      <article class="panel">
+        <div class="panel-head">
+          <h2>가사</h2>
+          <label class="switch"><input type="checkbox" data-toggle="highlight" ${ui.highlight ? 'checked' : ''}><i></i>단어 하이라이트</label>
+        </div>
+        <div class="lyrics ${ui.highlight ? '' : 'plain'}">${lyricsHtml}</div>
+      </article>
+
+      <aside class="panel vocab-panel ${ui.hideMeaning ? 'hide-meaning' : ''}">
+        <div class="panel-head">
+          <h2>단어장 <span class="muted" style="font-weight:500">${song.vocab.length}</span></h2>
+          <div class="acts">
+            <button class="btn sm ghost" data-action="bulk-edit" data-id="${song.id}" title="텍스트 규격으로 한 번에 편집">${ICON.text}텍스트 편집</button>
+            <button class="btn sm primary" data-action="add-vocab" data-id="${song.id}">${ICON.plus}추가</button>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab ${ui.filter === 'all' ? 'on' : ''}" data-action="filter" data-type="all">전체 <span class="n">${song.vocab.length}</span></button>
+          ${TYPE_KEYS.map((k) => `<button class="tab ${ui.filter === k ? 'on' : ''}" data-action="filter" data-type="${k}">${TYPES[k].label} <span class="n">${c[k]}</span></button>`).join('')}
+        </div>
+        <div class="vocab-tools">
+          <label class="switch"><input type="checkbox" data-toggle="hideMeaning" ${ui.hideMeaning ? 'checked' : ''}><i></i>뜻 가리기</label>
+          <label class="switch"><input type="checkbox" data-toggle="hideKnown" ${ui.hideKnown ? 'checked' : ''}><i></i>외운 것 숨기기</label>
+        </div>
+        ${filtered.length ? `<ul class="vocab-list">${filtered.map((v) => vocabCard(v, song, found.has(v.id))).join('')}</ul>`
+          : `<div class="vocab-empty">${song.vocab.length ? '조건에 맞는 항목이 없어요.' : '아직 단어장이 비어 있어요.<br>[추가] 또는 [텍스트 편집]으로 넣어 보세요.'}</div>`}
+      </aside>
+    </div>`;
+
+  // 같은 노래를 다시 그릴 때(외움 체크, 탭 등)는 플레이어를 그대로 두어 재생이 끊기지 않게 함.
+  // iframe은 DOM에서 옮기기만 해도 다시 로드되므로 플레이어 영역은 아예 건드리지 않는다.
+  const hero = $('.hero', app);
+  const curYt = $('.hero-player', app)?.dataset.yt || '';
+  if (hero && hero.dataset.song === song.id && curYt === (yt ? yt.id : '')) {
+    $('.hero > .cover', app).outerHTML = coverHtml(song, 'lg');
+    $('.hero-meta', app).innerHTML = metaHtml;
+    $('.song-grid', app).outerHTML = gridHtml;
+    return;
+  }
+
+  app.innerHTML = `
+    <a class="back" href="#/">${ICON.back}목록으로</a>
+    <section class="hero" data-song="${song.id}">
+      ${coverHtml(song, 'lg')}
+      <div class="hero-meta">${metaHtml}</div>
+      ${playerHtml}
+    </section>
+    ${gridHtml}`;
+}
+
+/** YouTube 주소에서 영상 ID와 시작 시간(초)을 뽑는다. 알아볼 수 없으면 null. */
+function parseYouTube(url) {
+  if (!url) return null;
+  let u;
+  try { u = new URL(String(url).trim()); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol)) return null;
+  const host = u.hostname.replace(/^(www|m|music)\./, '');
+  let id = '';
+  if (host === 'youtu.be') {
+    id = u.pathname.slice(1).split('/')[0];
+  } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    if (u.pathname === '/watch') id = u.searchParams.get('v') || '';
+    else {
+      const m = u.pathname.match(/^\/(embed|shorts|live|v)\/([^/?#]+)/);
+      if (m) id = m[2];
+    }
+  }
+  if (!/^[\w-]{11}$/.test(id)) return null;
+  const t = u.searchParams.get('t') || u.searchParams.get('start') || '';
+  const tm = t.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/);
+  const start = tm ? (+tm[1] || 0) * 3600 + (+tm[2] || 0) * 60 + (+tm[3] || 0) : 0;
+  return { id, start };
+}
+
+// file:// 로 열면 YouTube가 사이트 주소를 확인할 수 없어 임베드를 막는다(오류 153).
+// 이때는 작은 새 창에서 YouTube 페이지를 열어 재생한다.
+const EMBED_BLOCKED = location.protocol === 'file:';
+
+function playYouTube(btn) {
+  const { yt, start } = btn.dataset;
+  if (EMBED_BLOCKED) {
+    const url = `https://www.youtube.com/watch?v=${yt}${+start ? `&t=${start}s` : ''}`;
+    const win = window.open(url, 'jpop-youtube', 'width=720,height=460');
+    if (!win) location.assign(url);
+    return;
+  }
+  const params = new URLSearchParams({ autoplay: '1', rel: '0', playsinline: '1' });
+  if (+start) params.set('start', start);
+  const iframe = document.createElement('iframe');
+  iframe.src = `https://www.youtube.com/embed/${yt}?${params}`;
+  iframe.title = 'YouTube 플레이어';
+  iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+  iframe.allowFullscreen = true;
+  iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+  btn.replaceWith(iframe);
+}
+
+function vocabCard(v, song, inLyrics) {
+  const forms = (v.forms || []).join(', ');
+  return `
+    <li class="vcard t-${v.type} ${v.known ? 'known' : ''}" id="v-${v.id}" data-vid="${v.id}">
+      <div class="vc-top">
+        <button class="check-btn" data-action="toggle-known" data-id="${song.id}" data-vid="${v.id}" title="외움 표시">${ICON.check}</button>
+        <span class="chip t-${v.type}">${TYPES[v.type].label}</span>
+        ${inLyrics ? '' : '<span class="vc-warn" title="가사 속 형태를 입력하면 가사에 표시됩니다">가사에서 못 찾음</span>'}
+        <div class="acts">
+          <button class="icon-btn" data-action="edit-vocab" data-id="${song.id}" data-vid="${v.id}" title="수정">${ICON.edit}</button>
+          <button class="icon-btn danger" data-action="delete-vocab" data-id="${song.id}" data-vid="${v.id}" title="삭제">${ICON.trash}</button>
+        </div>
+      </div>
+      <div class="vc-head"><span class="vc-term">${esc(v.term)}</span>${v.reading ? `<span class="vc-reading">${esc(v.reading)}</span>` : ''}</div>
+      <div class="vc-meaning" data-action="reveal">${esc(v.meaning)}</div>
+      ${forms || v.note ? `<div class="vc-sub">
+        ${forms ? `<div><b>가사 속</b><span class="jp">${esc(forms)}</span></div>` : ''}
+        ${v.note ? `<div><b>메모</b>${esc(v.note)}</div>` : ''}
+      </div>` : ''}
+    </li>`;
+}
+
+/* =========================================================
+ * 모달 (스택형)
+ * ======================================================= */
+const modalRoot = $('#modal-root');
+
+function openModal({ title, body, footer = '', size = '', sheet = false }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-backdrop' + (sheet ? ' sheet' : '');
+  wrap.innerHTML = `
+    <div class="modal ${size}" role="dialog" aria-modal="true">
+      <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" data-action="close-modal" aria-label="닫기">${ICON.x}</button></div>
+      <div class="modal-body">${body}</div>
+      ${footer ? `<div class="modal-foot">${footer}</div>` : ''}
+    </div>`;
+  wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) closeModal(); });
+  modalRoot.appendChild(wrap);
+  document.body.classList.add('modal-open');
+  setTimeout(() => { const f = $('[autofocus]', wrap); if (f) f.focus(); });
+  return wrap;
+}
+
+function closeModal() {
+  const top = modalRoot.lastElementChild;
+  if (top) top.remove();
+  if (!modalRoot.children.length) document.body.classList.remove('modal-open');
+}
+
+function confirmDialog(message, onOk, okLabel = '삭제') {
+  const m = openModal({
+    title: '확인',
+    body: `<p style="margin:4px 0 8px;color:var(--text-2)">${message}</p>`,
+    footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn danger solid" data-confirm>${esc(okLabel)}</button>`,
+  });
+  $('[data-confirm]', m).addEventListener('click', () => { closeModal(); onOk(); });
+  setTimeout(() => $('[data-confirm]', m).focus());
+}
+
+function showErrors(box, errors, title) {
+  box.hidden = false;
+  box.innerHTML = `<b>${esc(title)}</b><ul>${errors.map((e) =>
+    `<li>${e.line ? `<code>${e.line}번째 줄</code> ` : ''}${esc(e.msg)}</li>`).join('')}</ul>`;
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+/* ---------- 노래 추가 / 수정 ---------- */
+function openSongForm(song) {
+  const isNew = !song;
+  const s = song || { title: '', artist: '', lyrics: '', youtube: '' };
+  const m = openModal({
+    title: isNew ? '노래 추가' : '곡 정보 / 가사 수정',
+    size: 'wide',
+    body: `
+      <form id="song-form" class="form" novalidate>
+        <div class="row2">
+          <label class="field"><span>노래 제목 <em>*</em></span><input name="title" value="${esc(s.title)}" placeholder="예) 夜に駆ける" autofocus></label>
+          <label class="field"><span>가수 <em>*</em></span><input name="artist" value="${esc(s.artist)}" placeholder="예) YOASOBI"></label>
+        </div>
+        <label class="field"><span>가사 전체 <em>*</em></span><textarea name="lyrics" rows="14" class="jp" placeholder="가사를 줄 단위로 붙여넣으세요. 빈 줄은 절 구분으로 표시됩니다.">${esc(s.lyrics)}</textarea>
+          <div class="lyrics-tools">
+            <button type="button" class="btn sm outline" data-clean-lyrics>일본어 가사만 남기기</button>
+            <span class="hint">한글 발음·번역 줄, [Chorus] 같은 표시, 출처 줄을 지우고 일본어 줄만 남깁니다.</span>
+          </div></label>
+        <label class="field"><span>YouTube 링크<small>선택</small></span><input name="youtube" value="${esc(s.youtube || '')}" placeholder="https://youtu.be/..."><span class="hint">넣으면 노래 화면에서 바로 재생할 수 있어요. 주소 끝에 ?t=30 처럼 시간을 붙이면 그 시점부터 재생합니다.</span></label>
+        ${isNew ? `
+        <details class="field">
+          <summary>단어장도 같이 입력<small>선택 · 나중에 추가해도 됩니다</small></summary>
+          <textarea name="vocab" rows="8" class="mono" spellcheck="false" placeholder="${esc(FORMAT_HEADER + '\n단어 | 夢 | ゆめ | 꿈\n관용구 | 胸を打つ | むねをうつ | 감동시키다 | 胸を打った')}"></textarea>
+          <p class="hint">한 줄에 한 항목. 형식은 <a data-action="guide">입력 규격 보기</a></p>
+        </details>` : ''}
+        <div class="form-error" hidden></div>
+      </form>`,
+    footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" type="submit" form="song-form">${isNew ? '추가하기' : '저장'}</button>`,
+  });
+
+  $('[data-clean-lyrics]', m).addEventListener('click', () => {
+    const ta = $('#song-form', m).lyrics;
+    const before = ta.value;
+    const after = cleanLyrics(before);
+    if (!after.trim()) { toast('일본어 줄을 찾지 못했어요', 'error'); return; }
+    if (after === before.trim()) { toast('정리할 부분이 없어요'); return; }
+    ta.value = after;
+    const count = (t) => t.split(/\r?\n/).filter((l) => l.trim()).length;
+    toast(`${count(before) - count(after)}줄을 지우고 ${count(after)}줄을 남겼어요`);
+  });
+
+  $('#song-form', m).addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const title = f.title.value.trim();
+    const artist = f.artist.value.trim();
+    const lyrics = f.lyrics.value.replace(/\s+$/, '');
+    const youtube = f.youtube.value.trim();
+    const errBox = $('.form-error', f);
+    const errs = [];
+    if (!title) errs.push({ msg: '노래 제목을 입력하세요.' });
+    if (!artist) errs.push({ msg: '가수를 입력하세요.' });
+    if (!lyrics.trim()) errs.push({ msg: '가사를 입력하세요.' });
+    if (youtube && !parseYouTube(youtube)) errs.push({ msg: 'YouTube 영상 링크를 알아볼 수 없어요. 영상 페이지 주소나 공유 링크(https://youtu.be/...)를 넣어 주세요.' });
+    let vocab = [];
+    if (isNew && f.vocab && f.vocab.value.trim()) {
+      const r = parseVocab(f.vocab.value);
+      if (r.errors.length) errs.push(...r.errors.map((x) => ({ ...x, msg: '[단어장] ' + x.msg })));
+      vocab = r.entries;
+    }
+    if (errs.length) { showErrors(errBox, errs, '입력을 확인해 주세요'); return; }
+
+    const t = Date.now();
+    if (isNew) {
+      const ns = { id: uid(), title, artist, lyrics, youtube, vocab, createdAt: t, updatedAt: t };
+      db.songs.push(ns);
+      if (!persist()) { db.songs.pop(); return; }
+      closeModal();
+      toast('노래를 추가했어요');
+      location.hash = `#/song/${ns.id}`;
+    } else {
+      Object.assign(song, { title, artist, lyrics, youtube, updatedAt: t });
+      persist();
+      closeModal();
+      toast('저장했어요');
+      render();
+    }
+  });
+}
+
+/* ---------- 단어 추가 / 수정 ---------- */
+function openVocabForm(song, entry) {
+  const isNew = !entry;
+  const v = entry || { type: ui.filter !== 'all' ? ui.filter : 'word', term: '', reading: '', meaning: '', forms: [], note: '' };
+  const m = openModal({
+    title: isNew ? '단어장 항목 추가' : '단어장 항목 수정',
+    body: `
+      <form id="vocab-form" class="form" novalidate>
+        <div class="field"><span>종류 <em>*</em></span>
+          <div class="seg">${TYPE_KEYS.map((k) => `<label class="t-${k}"><input type="radio" name="type" value="${k}" ${v.type === k ? 'checked' : ''}><span>${TYPES[k].label}</span></label>`).join('')}</div>
+        </div>
+        <div class="row2">
+          <label class="field"><span>표기 (기본형) <em>*</em></span><input name="term" class="jp" value="${esc(v.term)}" placeholder="예) 胸を打つ" autofocus></label>
+          <label class="field"><span>읽기<small>히라가나</small></span><input name="reading" class="jp" value="${esc(v.reading)}" placeholder="예) むねをうつ"></label>
+        </div>
+        <label class="field"><span>뜻 <em>*</em></span><input name="meaning" value="${esc(v.meaning)}" placeholder="예) 감동시키다, 마음을 울리다"></label>
+        <label class="field"><span>가사 속 형태<small>가사에 실제로 나온 모양 · 여러 개면 쉼표로</small></span><input name="forms" class="jp" value="${esc((v.forms || []).join(', '))}" placeholder="예) 胸を打った, 胸を打つ"></label>
+        <label class="field"><span>메모<small>선택</small></span><input name="note" value="${esc(v.note)}" placeholder="예) 직역: 가슴을 치다 / 활용·뉘앙스 등"></label>
+        <p class="hint">가사 속 형태를 비워 두면 표기 그대로 가사에서 찾아 표시합니다. 활용되어 나온 경우(て형, 과거형 등) 실제 모양을 적어 주세요.</p>
+        <div class="form-error" hidden></div>
+      </form>`,
+    footer: `<button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" type="submit" form="vocab-form">${isNew ? '추가' : '저장'}</button>`,
+  });
+
+  $('#vocab-form', m).addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const data = {
+      type: f.type.value,
+      term: pipeSafe(f.term.value),
+      reading: pipeSafe(f.reading.value),
+      meaning: pipeSafe(f.meaning.value),
+      forms: splitForms(pipeSafe(f.forms.value)),
+      note: pipeSafe(f.note.value),
+    };
+    const errs = [];
+    if (!TYPES[data.type]) errs.push({ msg: '종류를 선택하세요.' });
+    if (!data.term) errs.push({ msg: '표기를 입력하세요.' });
+    if (!data.meaning) errs.push({ msg: '뜻을 입력하세요.' });
+    if (errs.length) { showErrors($('.form-error', f), errs, '입력을 확인해 주세요'); return; }
+
+    if (isNew) song.vocab.push({ id: uid(), known: false, ...data });
+    else Object.assign(entry, data);
+    song.updatedAt = Date.now();
+    persist();
+    closeModal();
+    toast(isNew ? '추가했어요' : '저장했어요');
+    render();
+  });
+}
+
+/* ---------- 텍스트 일괄 편집 ---------- */
+function openBulkEdit(song) {
+  const m = openModal({
+    title: '단어장 텍스트 편집',
+    size: 'wide',
+    body: `
+      <div class="form">
+        <p class="hint">한 줄에 한 항목, 칸은 <code>|</code> 로 구분합니다. <code>#</code> 으로 시작하는 줄은 무시됩니다.
+          줄 순서가 곧 단어장 순서입니다. 형식이 헷갈리면 <a data-action="guide">입력 규격 보기</a></p>
+        <label class="field"><textarea id="bulk-text" rows="18" class="mono" spellcheck="false">${esc(serializeVocab(song.vocab))}</textarea></label>
+        <div class="form-error" hidden></div>
+      </div>`,
+    footer: `<span class="left hint" id="bulk-count"></span><button class="btn ghost" data-action="close-modal">취소</button><button class="btn primary" data-bulk-save>저장</button>`,
+  });
+  const ta = $('#bulk-text', m);
+  const count = $('#bulk-count', m);
+  const update = () => {
+    const r = parseVocab(ta.value);
+    count.textContent = `항목 ${r.entries.length}개${r.errors.length ? ` · 오류 ${r.errors.length}개` : ''}`;
+  };
+  ta.addEventListener('input', update);
+  update();
+  setTimeout(() => ta.focus());
+
+  $('[data-bulk-save]', m).addEventListener('click', () => {
+    const r = parseVocab(ta.value, song.vocab);
+    if (r.errors.length) { showErrors($('.form-error', m), r.errors, `${r.errors.length}개 줄에 오류가 있어 저장하지 않았어요`); return; }
+    song.vocab = r.entries;
+    song.updatedAt = Date.now();
+    persist();
+    closeModal();
+    toast(`단어장 ${r.entries.length}개 항목을 저장했어요`);
+    render();
+  });
+}
+
+/* ---------- 입력 규격 안내 ---------- */
+function openGuide() {
+  openModal({
+    title: '단어장 입력 규격',
+    size: 'wide',
+    body: `
+      <div class="guide">
+        <h4>기본 형식</h4>
+        <p>한 줄에 한 항목, 칸은 세로 막대 <code>|</code> 로 구분합니다.</p>
+        <pre>종류 | 표기 | 읽기 | 뜻 | 가사 속 형태 | 메모</pre>
+
+        <h4>칸 설명</h4>
+        <table>
+          <tr><th>칸</th><th>설명</th><th>예시</th></tr>
+          <tr><td>종류 <span class="req">필수</span></td><td><code>단어</code> <code>관용구</code> <code>표현</code> <code>문법</code><br>짧게 <code>w</code> <code>i</code> <code>p</code> <code>g</code> 도 됩니다.</td><td>관용구</td></tr>
+          <tr><td>표기 <span class="req">필수</span></td><td>사전에 실린 기본형. 동사·형용사는 원형으로.<br>문법은 <code>〜ても</code> 처럼 물결표를 붙여도 됩니다.</td><td class="jp">胸を打つ</td></tr>
+          <tr><td>읽기</td><td>히라가나 읽기. 없으면 비워 둡니다.</td><td class="jp">むねをうつ</td></tr>
+          <tr><td>뜻 <span class="req">필수</span></td><td>한국어 뜻. 여러 뜻은 쉼표로 자유롭게.</td><td>감동시키다, 마음을 울리다</td></tr>
+          <tr><td>가사 속 형태</td><td>가사에 <b>실제로 나온 모양</b>. 활용형(て형·과거형·부정형 등)이면 꼭 적어 주세요. 여러 개는 쉼표 <code>,</code> 로 구분.<br>비워 두면 표기 그대로 가사에서 찾습니다.</td><td class="jp">胸を打った, 胸を打つ</td></tr>
+          <tr><td>메모</td><td>직역, 품사, 뉘앙스, 접속 규칙 등 자유 메모.</td><td>직역: 가슴을 치다</td></tr>
+        </table>
+
+        <h4>규칙</h4>
+        <ul>
+          <li>뒤쪽의 빈 칸은 생략해도 됩니다. 중간 칸을 비우려면 <code>| |</code> 처럼 자리만 남겨 둡니다.</li>
+          <li><code>#</code> 으로 시작하는 줄과 빈 줄은 무시됩니다. 메모나 구역 나누기에 쓰세요.</li>
+          <li>내용 안에 <code>|</code> 자체를 써야 하면 전각 <code>｜</code> 를 씁니다.</li>
+          <li>가사 하이라이트는 긴 형태부터 우선 매칭합니다. 문법처럼 짧은 형태(<code>ても</code>)는 다른 단어 안에서도 잡힐 수 있으니 필요하면 <code>溢れても</code> 처럼 앞말까지 적어 주세요.</li>
+          <li>텍스트 편집으로 저장해도 같은 종류 + 같은 표기의 항목은 "외움" 표시가 유지됩니다.</li>
+        </ul>
+
+        <h4>종류 고르는 기준</h4>
+        <table>
+          <tr><td>단어</td><td>명사·동사·형용사·부사 등 낱말 하나</td><td class="jp">夢 / 溢れる / 儚い</td></tr>
+          <tr><td>관용구</td><td>단어의 뜻을 합쳐도 전체 뜻이 안 나오는 굳은 표현</td><td class="jp">胸を打つ / 目を奪われる</td></tr>
+          <tr><td>표현</td><td>뜻은 그대로지만 덩어리로 외우면 좋은 말투·구절</td><td class="jp">どうしようもない / 歩き出す</td></tr>
+          <tr><td>문법</td><td>문형·조사·어미 등 접속 규칙이 있는 것</td><td class="jp">〜ても / 〜ながら / 〜ように</td></tr>
+        </table>
+
+        <h4>예시</h4>
+        <pre># 1절
+단어 | 夜空 | よぞら | 밤하늘
+단어 | 数える | かぞえる | 세다 | 数えて
+표현 | どうしようもない | | 어찌할 도리가 없다
+w | 抱く | いだく | (마음에) 품다 | 抱いて | だく로도 읽음
+
+# 후렴
+관용구 | 胸を打つ | むねをうつ | 감동시키다 | 胸を打つ | 직역: 가슴을 치다
+g | 〜ても | | ~해도, ~하더라도 | ても | 동사 て형 + も</pre>
+      </div>`,
+    footer: '<button class="btn primary" data-action="close-modal">확인</button>',
+  });
+}
+
+/* ---------- 백업 ---------- */
+function openBackup() {
+  const total = db.songs.reduce((n, s) => n + s.vocab.length, 0);
+  const m = openModal({
+    title: '백업 / 복원',
+    body: `
+      <div class="backup-box">
+        <p class="hint">데이터는 이 브라우저의 localStorage에 자동 저장됩니다. 브라우저 데이터를 지우거나 다른 브라우저·PC에서 열면 보이지 않으니, 가끔 파일로 내보내 두세요.</p>
+        <div class="backup-card">
+          <h4>내보내기</h4>
+          <p>노래 ${db.songs.length}곡 · 단어장 ${total}개 항목을 JSON 파일로 저장합니다.</p>
+          <div class="row"><button class="btn primary" data-export>${ICON.down}JSON 내보내기</button></div>
+        </div>
+        <div class="backup-card">
+          <h4>가져오기</h4>
+          <p>내보낸 JSON 파일을 불러옵니다.</p>
+          <div class="row" style="margin-bottom:12px">
+            <label class="radio"><input type="radio" name="imode" value="merge" checked>합치기 (같은 노래는 파일 내용으로 갱신)</label>
+            <label class="radio"><input type="radio" name="imode" value="replace">전부 덮어쓰기</label>
+          </div>
+          <div class="row">
+            <input type="file" accept=".json,application/json" data-import-file hidden>
+            <button class="btn outline" data-import>${ICON.up}파일 선택</button>
+          </div>
+        </div>
+      </div>`,
+    footer: '<button class="btn ghost" data-action="close-modal">닫기</button>',
+  });
+
+  $('[data-export]', m).addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify({ ...db, exportedAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    const d = new Date();
+    a.href = URL.createObjectURL(blob);
+    a.download = `jpop-vocab-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('파일로 내보냈어요');
+  });
+
+  const fileInput = $('[data-import-file]', m);
+  $('[data-import]', m).addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files[0];
+    if (!file) return;
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+      if (!data || !Array.isArray(data.songs)) throw new Error('songs 배열이 없습니다');
+      data.songs = data.songs.map(normalizeSong);
+    } catch (e) {
+      toast('가져오기 실패: ' + e.message, 'error');
+      fileInput.value = '';
+      return;
+    }
+    const mode = $('input[name="imode"]:checked', m).value;
+    const apply = () => {
+      if (mode === 'replace') {
+        db = { version: 1, songs: data.songs };
+      } else {
+        for (const s of data.songs) {
+          const i = db.songs.findIndex((x) => x.id === s.id);
+          if (i >= 0) db.songs[i] = s; else db.songs.push(s);
+        }
+      }
+      persist();
+      closeModal();
+      toast(`${data.songs.length}곡을 가져왔어요`);
+      render();
+    };
+    if (mode === 'replace') confirmDialog(`현재 노래 ${db.songs.length}곡을 모두 지우고 파일 내용(${data.songs.length}곡)으로 바꿉니다.`, apply, '덮어쓰기');
+    else apply();
+    fileInput.value = '';
+  });
+}
+
+function normalizeSong(s) {
+  if (!s || typeof s !== 'object') throw new Error('잘못된 노래 데이터');
+  const t = Date.now();
+  return {
+    id: String(s.id || uid()),
+    title: String(s.title || '').trim() || '(제목 없음)',
+    artist: String(s.artist || '').trim() || '(가수 없음)',
+    lyrics: String(s.lyrics || ''),
+    youtube: String(s.youtube || ''),
+    createdAt: Number(s.createdAt) || t,
+    updatedAt: Number(s.updatedAt) || t,
+    vocab: (Array.isArray(s.vocab) ? s.vocab : []).filter((v) => v && TYPES[v.type] && v.term && v.meaning).map((v) => ({
+      id: String(v.id || uid()),
+      type: v.type,
+      term: String(v.term),
+      reading: String(v.reading || ''),
+      meaning: String(v.meaning),
+      forms: Array.isArray(v.forms) ? v.forms.map(String) : splitForms(v.forms),
+      note: String(v.note || ''),
+      known: !!v.known,
+    })),
+  };
+}
+
+/* ---------- 예시 곡 (직접 지은 가사) ---------- */
+function addSampleSong() {
+  const t = Date.now();
+  const lyrics = [
+    '夜空に浮かぶ星を数えて',
+    '君の名前をそっと呼んだ',
+    'どうしようもない想いを抱いて',
+    '明日へ向かって歩き出す',
+    '',
+    '涙が溢れても 振り返らない',
+    '胸を打つあの言葉を',
+    '今も覚えているよ',
+  ].join('\n');
+  const vocabText = [
+    '단어 | 夜空 | よぞら | 밤하늘',
+    '단어 | 浮かぶ | うかぶ | (하늘·물 위에) 뜨다, 떠오르다',
+    '단어 | 数える | かぞえる | 세다 | 数えて',
+    '단어 | 想い | おもい | 마음, 그리움 | | 思い보다 감정적인 뉘앙스',
+    '표현 | どうしようもない | | 어찌할 도리가 없다',
+    '단어 | 抱く | いだく | (마음에) 품다 | 抱いて | だく로도 읽음',
+    '표현 | 歩き出す | あるきだす | 걷기 시작하다 | | ます형 + 出す = ~하기 시작하다',
+    '단어 | 溢れる | あふれる | 넘치다, 넘쳐흐르다 | 溢れ',
+    '문법 | 〜ても | | ~해도, ~하더라도 | ても | 동사 て형 + も',
+    '단어 | 振り返る | ふりかえる | 뒤돌아보다 | 振り返らない',
+    '관용구 | 胸を打つ | むねをうつ | 감동시키다, 마음을 울리다 | | 직역: 가슴을 치다',
+  ].join('\n');
+  const song = { id: uid(), title: '星の約束', artist: '예시 곡', lyrics, youtube: '', vocab: parseVocab(vocabText).entries, createdAt: t, updatedAt: t };
+  db.songs.push(song);
+  persist();
+  location.hash = `#/song/${song.id}`;
+}
+
+/* =========================================================
+ * 토스트
+ * ======================================================= */
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $('#toast-root').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'error' ? 4000 : 2200);
+}
+
+/* =========================================================
+ * 이벤트
+ * ======================================================= */
+document.addEventListener('click', (e) => {
+  const mark = e.target.closest('.lyrics:not(.plain) .hl');
+  if (mark) {
+    // 좁은 화면은 단어장이 가사 아래에 있어 이동하면 흐름이 끊기므로 시트로 보여줌
+    if (matchMedia('(max-width: 1000px)').matches) openWordSheet(mark.dataset.vid);
+    else focusCard(mark.dataset.vid);
+    return;
+  }
+
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const { action, id, vid } = el.dataset;
+  const song = id ? getSong(id) : null;
+  const entry = song && vid ? song.vocab.find((v) => v.id === vid) : null;
+
+  switch (action) {
+    case 'close-modal': closeModal(); break;
+    case 'play-yt': playYouTube(el); break;
+    case 'guide': openGuide(); break;
+    case 'backup': openBackup(); break;
+    case 'add-song': openSongForm(); break;
+    case 'sample-song': addSampleSong(); break;
+    case 'edit-song': if (song) openSongForm(song); break;
+    case 'delete-song':
+      if (song) confirmDialog(`<b class="jp">${esc(song.title)}</b><br>노래와 단어장 ${song.vocab.length}개 항목을 삭제할까요? 되돌릴 수 없어요.`, () => {
+        db.songs = db.songs.filter((s) => s.id !== song.id);
+        persist();
+        toast('노래를 삭제했어요');
+        location.hash = '#/';
+      });
+      break;
+    case 'add-vocab': if (song) openVocabForm(song); break;
+    case 'edit-vocab': if (entry) openVocabForm(song, entry); break;
+    case 'delete-vocab':
+      if (entry) confirmDialog(`<b class="jp">${esc(entry.term)}</b> 항목을 삭제할까요?`, () => {
+        song.vocab = song.vocab.filter((v) => v.id !== entry.id);
+        song.updatedAt = Date.now();
+        persist();
+        render();
+      });
+      break;
+    case 'toggle-known':
+      if (entry) { entry.known = !entry.known; persist(); render(); }
+      break;
+    case 'bulk-edit': if (song) openBulkEdit(song); break;
+    case 'filter': ui.filter = el.dataset.type; saveUI(); render(); break;
+    case 'reveal':
+      if (el.closest('.hide-meaning')) el.classList.toggle('revealed');
+      break;
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const key = e.target.dataset && e.target.dataset.toggle;
+  if (!key) return;
+  ui[key] = e.target.checked;
+  saveUI();
+  render();
+});
+
+// 단어 카드 hover → 가사 속 위치 강조
+app.addEventListener('mouseover', (e) => {
+  const card = e.target.closest('.vcard');
+  const prev = app.dataset.linked;
+  const next = card ? card.dataset.vid : '';
+  if (prev === next) return;
+  if (prev) $$(`.hl[data-vid="${prev}"]`, app).forEach((x) => x.classList.remove('linked'));
+  if (next) $$(`.hl[data-vid="${next}"]`, app).forEach((x) => x.classList.add('linked'));
+  app.dataset.linked = next;
+});
+
+function openWordSheet(vid) {
+  const r = route();
+  const song = r.name === 'song' ? getSong(r.id) : null;
+  const v = song && song.vocab.find((x) => x.id === vid);
+  if (!v) return;
+  const forms = (v.forms || []).join(', ');
+  const m = openModal({
+    title: TYPES[v.type].label,
+    sheet: true,
+    body: `
+      <div class="sheet-term">${esc(v.term)}</div>
+      ${v.reading ? `<div class="sheet-reading">${esc(v.reading)}</div>` : ''}
+      <div class="sheet-meaning">${esc(v.meaning)}</div>
+      ${forms ? `<div class="sheet-sub"><b>가사 속</b><span class="jp">${esc(forms)}</span></div>` : ''}
+      ${v.note ? `<div class="sheet-sub"><b>메모</b>${esc(v.note)}</div>` : ''}`,
+    footer: `<button class="btn outline left" data-sheet-known>${v.known ? '외움 해제' : '외움 표시'}</button>
+             <button class="btn ghost" data-sheet-card>카드로 이동</button>
+             <button class="btn primary" data-action="close-modal">닫기</button>`,
+  });
+  $('[data-sheet-known]', m).addEventListener('click', () => {
+    v.known = !v.known;
+    persist();
+    closeModal();
+    render();
+    toast(v.known ? '외움으로 표시했어요' : '외움 표시를 해제했어요');
+  });
+  $('[data-sheet-card]', m).addEventListener('click', () => { closeModal(); focusCard(vid); });
+}
+
+function focusCard(vid, retried = false) {
+  const card = document.getElementById('v-' + vid);
+  if (!card) {
+    if (retried) return;
+    // 필터/숨김 때문에 안 보이면 해제 후 다시 시도
+    ui.filter = 'all';
+    ui.hideKnown = false;
+    saveUI();
+    render();
+    return requestAnimationFrame(() => focusCard(vid, true));
+  }
+  card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  card.classList.remove('flash');
+  void card.offsetWidth;
+  card.classList.add('flash');
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && modalRoot.children.length) { closeModal(); return; }
+  if (e.key === '/' && !modalRoot.children.length && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) {
+    e.preventDefault();
+    $('#search').focus();
+  }
+});
+
+// 검색 결과에서 단어 클릭 → 노래로 이동 후 해당 카드 강조
+let pendingFocus = null;
+app.addEventListener('click', (e) => {
+  const r = e.target.closest('.result[data-focus]');
+  if (r) pendingFocus = r.dataset.focus;
+});
+
+const search = $('#search');
+search.addEventListener('input', () => {
+  ui.query = search.value;
+  if (route().name !== 'home') location.hash = '#/';
+  else render();
+});
+
+window.addEventListener('hashchange', () => {
+  if (route().name === 'song' && ui.query) { ui.query = ''; search.value = ''; }
+  window.scrollTo(0, 0);
+  render();
+  if (pendingFocus) {
+    const id = pendingFocus;
+    pendingFocus = null;
+    requestAnimationFrame(() => focusCard(id));
+  }
+});
+
+// 다른 탭에서 수정했을 때 동기화
+window.addEventListener('storage', (e) => {
+  if (e.key === STORAGE_KEY) { db = loadDB(); render(); }
+});
+
+render();
+})();
