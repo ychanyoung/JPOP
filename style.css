@@ -173,6 +173,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .public-check { display: flex; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-soft); }
 .public-check .hint { margin: 0; font-weight: 400; }
 .hero-actions .hint { align-self: center; margin: 0; }
+.stack-only { display: none; }
 
 /* ---------- covers ---------- */
 .cover {
@@ -543,6 +544,7 @@ details.field[open] summary { margin-bottom: 6px; }
 
 @media (max-width: 1000px) {
   .song-grid { grid-template-columns: 1fr; }
+  .stack-only { display: inline-flex; }
   .vocab-panel { position: static; max-height: none; }
   .stat-row { grid-template-columns: repeat(3, 1fr); }
   .hero { flex-wrap: wrap; }

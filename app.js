@@ -140,14 +140,34 @@ const sb = (location.protocol !== 'file:' && window.supabase)
 
 let mode = 'local';      // 'local' | 'cloud'
 let session = null;
-const synced = new Map(); // 노래 id -> DB에 마지막으로 저장된 updatedAt
 let saveTimer = null;
 let saveChain = Promise.resolve();
 let syncState = 'idle';   // idle | saving | error
-// 저장된 로그인이 있으면 DB를 불러올 때까지 노래 주소를 목록으로 돌려보내지 않는다 (새로고침 대비)
+// 저장된 로그인이 있으면 DB를 불러올 때까지 화면을 "불러오는 중"으로 두고 고치지 못하게 한다
 let restoring = !!sb && Object.keys(localStorage).some((k) => /^sb-.+-auth-token$/.test(k));
 
+/*
+ * 동기화 상태
+ *  - loadedFor: 지금 db에 들어 있는 데이터의 계정 id. 이 값과 로그인 계정이 같을 때만 저장한다
+ *    (계정이 바뀌는 순간 이전 계정의 화면 데이터가 새 계정으로 저장되는 것을 막음)
+ *  - synced: 곡 id -> DB에 있는 것으로 알고 있는 updatedAt (다르면 저장할 곡)
+ *  - base: 내 곡의 마지막으로 불러오거나 저장한 내용. 다른 기기가 먼저 고쳤을 때 합치는 기준
+ *  - progressBase: 전체 곡에서 마지막으로 불러오거나 저장한 내 외움 단어 id 목록
+ */
+let loadedFor = null;
+let loadingFor = null;
+let cloudGen = 0;
+const synced = new Map();
+const base = new Map();
+const progressBase = new Map();
+
+const snap = (s) => JSON.parse(JSON.stringify(s));
+const knownSet = (s) => new Set(s.vocab.filter((v) => v.known).map((v) => v.id));
+const RECOVERY_KEY = (id) => `${STORAGE_KEY}:unsaved:${id}`;
+
 function persist() {
+  // 계정 데이터를 불러오는 중에는 아무것도 쓰지 않는다 (이전 화면 데이터가 섞이지 않게)
+  if (loadingFor || restoring) { toast('계정 데이터를 불러오는 중이에요. 잠시 뒤에 다시 해 주세요', 'error'); return false; }
   if (mode === 'cloud') {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => { saveChain = saveChain.then(cloudSave); }, 300);
@@ -163,8 +183,8 @@ function persist() {
   }
 }
 
-const toRow = (s) => ({
-  user_id: session.user.id,
+const toRow = (s, uid) => ({
+  user_id: uid,
   id: s.id,
   title: s.title,
   artist: s.artist,
@@ -188,136 +208,367 @@ const fromRow = (r) => ({
   owner: r.user_id,
 });
 
-/** 내가 고칠 수 있는 곡인지. 로그인 전(이 브라우저 저장)이나 owner가 없는 곡은 모두 내 곡 */
-const isMine = (s) => !s.owner || !session || s.owner === session.user.id;
-
-/** 전체 곡의 외움 표시를 계정별 기록(song_progress)으로 저장할 행 */
-const toProgressRow = (s) => ({
-  user_id: session.user.id,
-  song_owner: s.owner,
-  song_id: s.id,
-  known: s.vocab.filter((v) => v.known).map((v) => v.id),
-});
+/** 내가 고칠 수 있는 곡인지. 로그인 전(이 브라우저 저장)이나 이번에 새로 만든 곡(owner 없음)은 내 곡 */
+const isMine = (s) => mode !== 'cloud' || !loadedFor || !s.owner || s.owner === loadedFor;
 
 function dbErrorMessage(error) {
   if (error.code === 'P0001') return error.message; // DB 제한 규칙(곡 수, 전달 횟수)이 보낸 안내문
-  if (error.code === '42501') return '이 계정은 DB 사용이 허용되지 않았어요. SQL의 이메일 조건을 확인해 주세요.';
-  if (error.code === '42P01' || error.code === 'PGRST205') return 'songs 테이블이 없어요. SQL을 먼저 실행해 주세요.';
+  if (error.code === '23514') return '길이나 형식 제한을 넘었어요 (제목·가수 300자, 가사·해석 50000자)';
+  if (error.code === '42501') return '권한이 없어요.';
+  if (error.code === '42P01' || error.code === 'PGRST205') return '테이블이 없어요. SQL을 먼저 실행해 주세요.';
   return error.message || String(error);
 }
+// 다시 시도해도 안 되는 오류 (제한 초과, 형식 위반 등)
+const isPermanent = (error) => ['P0001', '23514', '22001', '23502', '22P02'].includes(error.code);
 
-/** 바뀐 노래(updatedAt이 DB와 다른 것)만 모아서 upsert. 실패하면 다음 저장 때 다시 시도. */
+/* ---------- 합치기: 다른 기기에서 먼저 고친 내용과 내 변경을 합친다 ---------- */
+const FIELDS = {
+  title: (s) => s.title, artist: (s) => s.artist, lyrics: (s) => s.lyrics || '',
+  translation: (s) => s.translation || '', youtube: (s) => s.youtube || '',
+  isPublic: (s) => !!s.isPublic, deletedAt: (s) => s.deletedAt || null,
+};
+const vocabKey = (v) => JSON.stringify([v.type, v.term, v.reading || '', v.meaning, v.forms || [], v.note || '', !!v.known, v.deletedAt || null]);
+
+/**
+ * b: 마지막으로 알던 DB 내용, l: 지금 내 화면, s: 지금 DB 내용
+ * 항목마다 내가 b에서 바꾼 것만 내 것으로, 나머지는 DB 것으로. 단어는 id별로 같은 규칙
+ */
+function mergeSong(b, l, s) {
+  b = b || s;
+  const out = { ...s, id: l.id, owner: l.owner, vocab: [] };
+  for (const [k, get] of Object.entries(FIELDS)) if (get(l) !== get(b)) out[k] = l[k];
+  const bm = new Map(b.vocab.map((v) => [v.id, vocabKey(v)]));
+  const lm = new Map(l.vocab.map((v) => [v.id, v]));
+  for (const sv of s.vocab) {
+    const lv = lm.get(sv.id);
+    out.vocab.push(lv && vocabKey(lv) !== bm.get(sv.id) ? lv : sv);
+  }
+  const have = new Set(s.vocab.map((v) => v.id));
+  for (const lv of l.vocab) if (!have.has(lv.id) && !bm.has(lv.id)) out.vocab.push(lv); // 내가 새로 넣은 단어
+  return out;
+}
+
+/** 한 곡 저장. 'ok' | 'dropped'(저장 불가라 정리함) | 'retry'(네트워크 등, 나중에 다시) | 'stale'(그 사이 계정이 바뀜) */
+async function saveSong(s, uid, gen, depth = 0) {
+  const stamp = s.updatedAt;
+  const sent = snap(s);
+  const row = toRow(s, uid);
+  const res = synced.has(s.id)
+    // DB가 내가 알던 그대로일 때만 덮어쓴다
+    ? await sb.from('songs').update(row).eq('user_id', uid).eq('id', s.id).eq('updated_at', synced.get(s.id)).select('id')
+    : await sb.from('songs').insert(row).select('id');
+  if (gen !== cloudGen) return 'stale';
+  if (!res.error && res.data.length) {
+    synced.set(s.id, stamp);
+    base.set(s.id, sent);
+    return 'ok';
+  }
+  if (res.error && res.error.code !== '23505') {
+    return isPermanent(res.error) ? dropSong(s, uid, gen, res.error) : 'retry';
+  }
+  // 다른 기기(탭)에서 먼저 바뀜: DB 것을 받아 합친 뒤 다시 저장
+  if (depth > 3) return 'retry';
+  const { data: cur, error } = await sb.from('songs').select('*').eq('user_id', uid).eq('id', s.id).maybeSingle();
+  if (gen !== cloudGen) return 'stale';
+  if (error) return 'retry';
+  if (!cur) { synced.delete(s.id); base.delete(s.id); return saveSong(s, uid, gen, depth + 1); }
+  const server = fromRow(cur);
+  // 기준이 없으면(처음 보는 곡) 곡 정보와 삭제 여부는 계정 쪽을, 단어는 양쪽을 합친다
+  const b = base.get(s.id) || { ...s, vocab: [] };
+  Object.assign(s, mergeSong(b, s, server), { updatedAt: Math.max(s.updatedAt, Date.now(), server.updatedAt + 1) });
+  synced.set(s.id, server.updatedAt);
+  base.set(s.id, snap(server));
+  render();
+  return saveSong(s, uid, gen, depth + 1);
+}
+
+/** 저장할 수 없는 곡 정리: 새 곡이면 화면에서 빼고, 있던 곡이면 DB 내용으로 되돌린다 */
+async function dropSong(s, uid, gen, error) {
+  const msg = dbErrorMessage(error);
+  if (!synced.has(s.id)) {
+    db.songs = db.songs.filter((x) => x !== s);
+    toast(`"${s.title}" 저장 실패: ${msg} · 이 곡은 추가하지 않았어요`, 'error');
+  } else {
+    const { data: cur, error: e2 } = await sb.from('songs').select('*').eq('user_id', uid).eq('id', s.id).maybeSingle();
+    if (gen !== cloudGen) return 'stale';
+    if (e2) return 'retry';
+    if (cur) {
+      const server = fromRow(cur);
+      Object.assign(s, server);
+      synced.set(s.id, server.updatedAt);
+      base.set(s.id, snap(server));
+    } else {
+      synced.set(s.id, s.updatedAt);
+    }
+    toast(`"${s.title}" 저장 실패: ${msg} · 마지막으로 저장된 내용으로 되돌렸어요`, 'error');
+  }
+  render();
+  return 'dropped';
+}
+
+/** 전체 곡의 내 외움 표시 저장: DB의 지금 기록에 내 변경(추가/해제)만 반영 */
+async function saveProgress(s, uid, gen) {
+  const stamp = s.updatedAt;
+  const local = knownSet(s);
+  const was = progressBase.get(s.id) || new Set();
+  const { data: cur, error } = await sb.from('song_progress').select('known')
+    .eq('user_id', uid).eq('song_owner', s.owner).eq('song_id', s.id).maybeSingle();
+  if (gen !== cloudGen) return 'stale';
+  if (error) return 'retry';
+  const next = new Set(cur ? cur.known : []);
+  for (const id of local) if (!was.has(id)) next.add(id);
+  for (const id of was) if (!local.has(id)) next.delete(id);
+  const { error: e2 } = await sb.from('song_progress')
+    .upsert({ user_id: uid, song_owner: s.owner, song_id: s.id, known: [...next] }, { onConflict: 'user_id,song_owner,song_id' });
+  if (gen !== cloudGen) return 'stale';
+  if (e2) {
+    if (!isPermanent(e2)) return 'retry';
+    synced.set(s.id, stamp);
+    toast(`"${s.title}" 외움 표시를 저장하지 못했어요: ${dbErrorMessage(e2)}`, 'error');
+    return 'dropped';
+  }
+  progressBase.set(s.id, next);
+  // 다른 기기에서 바꾼 표시를 화면에 반영. 저장 중에 내가 또 바꾼 단어는 그대로 둔다
+  let diff = false;
+  for (const v of s.vocab) {
+    if (v.known === local.has(v.id) && v.known !== next.has(v.id)) { v.known = next.has(v.id); diff = true; }
+  }
+  synced.set(s.id, stamp);
+  if (diff) render();
+  return 'ok';
+}
+
+/** 바뀐 곡을 한 곡씩 저장. 한 곡이 실패해도 나머지는 저장된다 */
 async function cloudSave() {
-  if (mode !== 'cloud' || !session) return;
+  const uid = session?.user.id;
+  const gen = cloudGen;
+  if (mode !== 'cloud' || !uid || uid !== loadedFor) return;
   const dirty = db.songs.filter((s) => synced.get(s.id) !== s.updatedAt);
-  if (!dirty.length) { setSync('idle'); return; }
-  // 내 곡은 songs에, 다른 계정이 올린 전체 곡은 외움 표시만 song_progress에 저장
-  const mine = dirty.filter(isMine);
-  const others = dirty.filter((s) => !isMine(s));
-  const marks = dirty.map((s) => [s.id, s.updatedAt]);
-  const fail = (error) => {
+  if (!dirty.length) {
+    localStorage.removeItem(RECOVERY_KEY(uid)); // 모두 저장됐으니 보관본은 필요 없음
+    setSync('idle');
+    return;
+  }
+  let changed = false;
+  let failed = false;
+  for (const s of dirty) {
+    if (gen !== cloudGen) return; // 저장 중에 계정이 바뀜
+    if (!db.songs.includes(s)) continue;
+    if (!s.owner) s.owner = uid; // 이 계정으로 로그인한 동안 만든 곡
+    const r = s.owner === uid ? await saveSong(s, uid, gen) : await saveProgress(s, uid, gen);
+    if (r === 'stale') return;
+    if (r === 'retry') failed = true; // 다음 곡은 계속 저장
+    changed = changed || r === 'dropped';
+  }
+  if (changed) render();
+  if (failed) {
     setSync('error');
-    toast('DB 저장 실패: ' + dbErrorMessage(error), 'error');
-  };
-  if (mine.length) {
-    const { error } = await sb.from('songs').upsert(mine.map(toRow), { onConflict: 'user_id,id' });
-    if (error) return fail(error);
+    toast('DB에 저장하지 못한 곡이 있어요. 인터넷 연결을 확인한 뒤 [저장 실패]를 눌러 다시 시도해 주세요', 'error');
+    return;
   }
-  if (others.length) {
-    const { error } = await sb.from('song_progress')
-      .upsert(others.map(toProgressRow), { onConflict: 'user_id,song_owner,song_id' });
-    if (error) return fail(error);
-  }
-  for (const [id, t] of marks) synced.set(id, t);
   // 저장하는 동안 또 바뀐 게 있으면 한 번 더
   if (db.songs.some((s) => synced.get(s.id) !== s.updatedAt)) return cloudSave();
+  localStorage.removeItem(RECOVERY_KEY(uid));
   setSync('idle');
 }
 
-const hasUnsaved = () => mode === 'cloud' && (syncState === 'saving' || db.songs.some((s) => synced.get(s.id) !== s.updatedAt));
+const dirtySongs = () => (mode === 'cloud' && loadedFor ? db.songs.filter((s) => synced.get(s.id) !== s.updatedAt) : []);
+const hasUnsaved = () => mode === 'cloud' && (syncState === 'saving' || dirtySongs().length > 0);
 
 function setSync(state) {
   syncState = state;
   renderAccount();
 }
 
+/* ---------- 저장 못 한 변경 보관 (로그아웃·계정 전환·창 닫기 때) ---------- */
+function stashUnsaved() {
+  const dirty = dirtySongs();
+  if (!dirty.length) return 0;
+  const items = dirty.map((s) => ({
+    song: s,
+    base: base.get(s.id) || null,
+    progressBase: progressBase.has(s.id) ? [...progressBase.get(s.id)] : null,
+  }));
+  try { localStorage.setItem(RECOVERY_KEY(loadedFor), JSON.stringify(items)); } catch {
+    toast('저장하지 못한 변경을 보관할 공간이 없어요. [백업]으로 내보내 두세요', 'error');
+    return 0;
+  }
+  return dirty.length;
+}
+
+/** 지난번에 저장하지 못한 변경을 지금 DB 내용과 합쳐서 다시 저장 대기로 둔다 */
+function restoreUnsaved(uid) {
+  const raw = localStorage.getItem(RECOVERY_KEY(uid));
+  if (!raw) return 0;
+  localStorage.removeItem(RECOVERY_KEY(uid));
+  let items;
+  try { items = JSON.parse(raw); } catch { return 0; }
+  if (!Array.isArray(items)) return 0;
+  const t = Date.now();
+  let n = 0;
+  for (const it of items) {
+    let local;
+    try { local = { ...normalizeSong(it.song), owner: it.song.owner || uid, isPublic: !!it.song.isPublic }; } catch { continue; }
+    const cur = db.songs.find((x) => x.id === local.id && x.owner === local.owner);
+    if (local.owner === uid) {
+      if (cur && cur.updatedAt === local.updatedAt) continue; // 이미 DB에 들어간 버전
+      if (cur) {
+        const was = it.base ? { ...normalizeSong(it.base), isPublic: !!it.base.isPublic } : cur;
+        Object.assign(cur, mergeSong(was, local, cur), { updatedAt: t });
+      } else {
+        db.songs.push({ ...local, updatedAt: t });
+        if (it.base) base.set(local.id, { ...normalizeSong(it.base), isPublic: !!it.base.isPublic });
+      }
+      n++;
+    } else if (cur) {
+      // 전체 곡 외움: 그때의 기준과 그때의 표시를 되살리면 저장할 때 DB 기록과 합쳐진다
+      const lk = knownSet(local);
+      for (const v of cur.vocab) v.known = lk.has(v.id);
+      progressBase.set(cur.id, new Set(it.progressBase || []));
+      cur.updatedAt = t;
+      n++;
+    }
+  }
+  return n;
+}
+
+/** 페이지 단위로 모두 불러오기 (한 번에 최대 1000줄 제한 대비) */
+async function fetchAll(make) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await make().range(from, from + 999);
+    if (error) return { error };
+    out.push(...data);
+    if (data.length < 1000) return { data: out };
+  }
+}
+
 async function enterCloud(s) {
-  session = s;
+  const uid = s.user.id;
+  if (loadingFor === uid) return; // 같은 계정을 이미 불러오는 중
+  // 다른 계정 데이터가 떠 있으면 그 계정의 저장 못 한 변경은 보관하고 정리
+  if (loadedFor && loadedFor !== uid) stashUnsaved();
+  const gen = ++cloudGen;
+  loadingFor = uid;
+  clearTimeout(saveTimer);
+  mode = 'local';
+  loadedFor = null;
+  session = null;
+  inbox = [];
+  restoring = true;
+  renderAccount();
+  render();
   if (location.search.includes('code=')) history.replaceState(null, '', location.pathname + location.hash);
-  const { data, error } = await sb.from('songs').select('*').is('deleted_at', null).order('created_at');
+
+  const { data, error } = await fetchAll(() => sb.from('songs').select('*').is('deleted_at', null).order('created_at').order('user_id').order('id'));
+  if (gen !== cloudGen) return; // 그 사이 다른 계정으로 바뀜
   if (error) {
-    toast('DB를 불러오지 못했어요: ' + dbErrorMessage(error), 'error');
-    session = null;
+    loadingFor = null;
     restoring = false;
+    db = loadDB();
+    toast('DB를 불러오지 못했어요: ' + dbErrorMessage(error), 'error');
     renderAccount();
     render();
     return;
   }
   const songs = data.map(fromRow);
   // 전체 곡에 들어 있는 외움 표시는 올린 사람의 것이므로 지우고, 내 기록으로 다시 채운다
-  const others = songs.filter((song) => song.owner !== s.user.id);
+  const others = songs.filter((song) => song.owner !== uid);
+  const prog = new Map();
   if (others.length) {
     for (const song of others) for (const v of song.vocab) v.known = false;
-    const { data: prog } = await sb.from('song_progress').select('song_owner, song_id, known');
-    const map = new Map((prog || []).map((p) => [p.song_owner + '/' + p.song_id, new Set(p.known)]));
+    const { data: rows, error: pe } = await fetchAll(() => sb.from('song_progress').select('song_owner, song_id, known').order('song_owner').order('song_id'));
+    if (gen !== cloudGen) return;
+    // 못 불러와도 저장할 때 DB 기록과 합치므로 기록이 지워지지는 않는다
+    if (pe) toast('전체 곡의 외움 표시를 불러오지 못했어요. 새로고침하면 다시 불러옵니다', 'error');
+    for (const p of rows || []) prog.set(p.song_owner + '/' + p.song_id, new Set(p.known));
     for (const song of others) {
-      const set = map.get(song.owner + '/' + song.id);
+      const set = prog.get(song.owner + '/' + song.id);
       if (set) for (const v of song.vocab) v.known = set.has(v.id);
     }
   }
+  session = s;
   mode = 'cloud';
+  loadedFor = uid;
+  loadingFor = null;
   restoring = false;
   db = { version: 1, songs };
   synced.clear();
-  for (const song of db.songs) synced.set(song.id, song.updatedAt);
+  base.clear();
+  progressBase.clear();
+  for (const song of songs) {
+    synced.set(song.id, song.updatedAt);
+    if (song.owner === uid) base.set(song.id, snap(song));
+    else progressBase.set(song.id, knownSet(song));
+  }
+  const restored = restoreUnsaved(uid);
   setSync('idle');
   render();
+  if (restored) {
+    toast(`지난번에 저장하지 못한 변경 ${restored}곡을 다시 저장해요`);
+    persist();
+  }
   offerMigration();
   loadInbox();
 }
 
 function leaveCloud() {
+  const kept = stashUnsaved();
+  clearTimeout(saveTimer);
+  cloudGen++;
   mode = 'local';
   session = null;
+  loadedFor = null;
+  loadingFor = null;
+  restoring = false;
   inbox = [];
   synced.clear();
+  base.clear();
+  progressBase.clear();
   db = loadDB();
   setSync('idle');
   render();
+  if (kept) toast(`저장하지 못한 변경 ${kept}곡은 이 브라우저에 보관했다가 다음 로그인 때 다시 저장해요`);
 }
 
-/** 로그인 전 이 브라우저에 넣어 둔 노래를 계정으로 옮길지 한 번 묻는다. */
+/** 로그인 전 이 브라우저에 넣어 둔 노래를 계정으로 옮길지 한 번 묻는다 (닫아도 다시 묻지 않음) */
 function offerMigration() {
-  const flag = `${STORAGE_KEY}:migrated:${session.user.id}`;
+  const me = loadedFor;
+  const flag = `${STORAGE_KEY}:migrated:${me}`;
   if (localStorage.getItem(flag)) return;
-  const local = loadDB().songs;
-  const liveCount = local.filter((s) => !s.deletedAt).length;
-  if (!liveCount) return;
+  const local = loadDB().songs.filter((s) => !s.deletedAt);
+  if (!local.length) return;
+  localStorage.setItem(flag, 'asked');
   const m = openModal({
     title: '이 브라우저의 노래 옮기기',
     body: `<p style="margin:4px 0 8px;color:var(--text-2);line-height:1.7">
-      로그인 전에 이 브라우저에 저장한 노래 <b>${liveCount}곡</b>이 있어요.<br>
-      계정(DB)으로 옮길까요? 같은 노래가 이미 있으면 이 브라우저의 내용으로 덮어씁니다.<br>
-      <span class="muted">브라우저에 있던 데이터는 지우지 않고 그대로 둡니다.</span></p>`,
-    footer: `<button class="btn ghost" data-mig-no>옮기지 않기</button><button class="btn primary" data-mig-yes>옮기기</button>`,
+      로그인 전에 이 브라우저에 저장한 노래 <b>${local.length}곡</b>이 있어요.<br>
+      계정(DB)으로 옮길까요? 계정에 같은 노래가 이미 있으면, 이 브라우저 쪽이 더 최근에 고친 경우에만 그 내용을 반영합니다.<br>
+      <span class="muted">브라우저에 있던 데이터는 지우지 않고 그대로 둡니다. 나중에는 [백업]의 가져오기로 옮길 수 있어요.</span></p>`,
+    footer: `<button class="btn ghost" data-action="close-modal">옮기지 않기</button><button class="btn primary" data-mig-yes>옮기기</button>`,
   });
-  $('[data-mig-no]', m).addEventListener('click', () => { localStorage.setItem(flag, 'skipped'); closeModal(); });
   $('[data-mig-yes]', m).addEventListener('click', async () => {
+    if (loadedFor !== me) { closeModal(); return; }
     const t = Date.now();
+    let added = 0;
+    let updated = 0;
+    let skipped = 0;
     for (const s of local) {
-      const copy = { ...s, updatedAt: Math.max(s.updatedAt, t) };
-      const i = db.songs.findIndex((x) => x.id === s.id);
-      if (i >= 0) db.songs[i] = copy; else db.songs.push(copy);
+      const cur = db.songs.find((x) => x.id === s.id);
+      if (cur && isMine(cur)) {
+        if (cur.updatedAt >= s.updatedAt) { skipped++; continue; }
+        // 내용만 반영하고 공개 여부 등은 계정 쪽 값을 유지
+        Object.assign(cur, mergeSong(base.get(cur.id), { ...s, owner: cur.owner, isPublic: cur.isPublic }, cur), { updatedAt: t });
+        updated++;
+      } else {
+        db.songs.push({ ...s, id: cur ? uid() : s.id, updatedAt: t });
+        added++;
+      }
     }
     closeModal();
-    clearTimeout(saveTimer);
-    saveChain = saveChain.then(cloudSave);
-    await saveChain;
-    if (syncState !== 'error') {
-      localStorage.setItem(flag, 'done');
-      toast(`${liveCount}곡을 계정으로 옮겼어요`);
-    }
+    persist();
     render();
+    toast(`새로 ${added}곡, 갱신 ${updated}곡${skipped ? `, 계정 쪽이 최신이라 건너뜀 ${skipped}곡` : ''}`);
   });
 }
 
@@ -364,9 +615,10 @@ function openAccountMenu() {
  *  - 보낼 때의 곡 묶음을 shares 테이블에 담아 두고, 받는 사람이 받기를 누르면 자기 단어장으로 복사
  *  - 제한(계정당 200곡, 하루 10번)은 DB 규칙이 지킨다. 운영자 계정은 제한 없음
  * ======================================================= */
-const OWNER_EMAIL = 'yooncy0511@gmail.com';
 const SONG_LIMIT = 200;
-const isOwner = () => (session?.user.email || '').toLowerCase() === OWNER_EMAIL;
+// 운영자 판별은 계정 id로 (DB의 is_owner()와 같은 값). 이메일은 받는 사람 주소 확인용
+const OWNER_ID = 'ebf06e85-4d1f-4137-a2ac-710cdc1d6168';
+const isOwner = () => mode === 'cloud' && session?.user.id === OWNER_ID;
 let inbox = [];
 
 async function loadInbox() {
@@ -582,13 +834,17 @@ async function acceptShare(sh) {
   clearTimeout(saveTimer);
   saveChain = saveChain.then(cloudSave);
   await saveChain;
-  if (syncState === 'error') {
-    // 저장이 안 됐으면 화면에서도 빼서 계속 재시도하지 않게 한다
-    const ids = new Set(incoming.map((s) => s.id));
-    db.songs = db.songs.filter((s) => !ids.has(s.id));
-    setSync('idle');
+  const failed = incoming.filter((s) => synced.get(s.id) !== s.updatedAt);
+  if (failed.length) {
+    // 저장이 안 된 곡은 화면에서도 빼서 계속 재시도하지 않게 하고, 전달은 대기로 둔다
+    db.songs = db.songs.filter((s) => !failed.includes(s));
+    if (!dirtySongs().length) setSync('idle');
     render();
-    return false;
+    if (failed.length === incoming.length) return false;
+    // 일부만 들어갔으면 전달은 받은 것으로 처리해서 다시 받을 때 중복되지 않게 한다
+    await respondShare(sh, 'accepted');
+    toast(`${incoming.length - failed.length}곡만 추가됐어요. ${failed.length}곡은 저장하지 못했어요`, 'error');
+    return true;
   }
   render();
   if (!(await respondShare(sh, 'accepted'))) return false;
@@ -734,9 +990,10 @@ function route() {
 let lastRendered = '';
 function render() {
   const r = route();
+  // 계정 데이터를 불러오는 동안은 이 브라우저의 옛 데이터를 보여 주거나 고치지 않게 한다
+  if (restoring) { lastRendered = ''; app.innerHTML = '<div class="empty"><p>불러오는 중...</p></div>'; return; }
   if (r.name === 'song') {
     const song = getSong(r.id);
-    if (!song && restoring) { app.innerHTML = '<div class="empty"><p>불러오는 중...</p></div>'; return; }
     if (!song) { location.hash = '#/'; return; }
     // 같은 노래를 다시 그릴 때는 단어장 스크롤 위치 유지
     const list = $('.vocab-list', app);
@@ -884,6 +1141,7 @@ function renderSong(song) {
         <p class="artist">${esc(song.artist)}</p>
         <div class="chips">${typeChips(vocab)}</div>
         <div class="hero-actions">
+          <button class="btn primary stack-only" data-action="study" data-id="${song.id}" ${filtered.length ? '' : 'disabled'}>${ICON.cards}카드 단어장</button>
           ${mine ? `
           <button class="btn outline" data-action="edit-song" data-id="${song.id}">${ICON.edit}곡 정보 / 가사 수정</button>
           <button class="btn danger" data-action="delete-song" data-id="${song.id}">${ICON.trash}노래 삭제</button>` : `
@@ -1815,17 +2073,21 @@ window.addEventListener('storage', (e) => {
 window.addEventListener('beforeunload', (e) => {
   if (hasUnsaved()) { e.preventDefault(); e.returnValue = ''; }
 });
+// 그래도 닫히면 저장 못 한 변경을 보관했다가 다음 로그인 때 다시 저장
+window.addEventListener('pagehide', () => { if (hasUnsaved()) stashUnsaved(); });
+// 뒤로 가기 캐시에서 돌아와 계속 실행되면 그 보관본은 쓰지 않는다 (이 창이 계속 저장함)
+window.addEventListener('pageshow', (e) => { if (e.persisted && loadedFor) localStorage.removeItem(RECOVERY_KEY(loadedFor)); });
 
 if (sb) {
   // 콜백 안에서 바로 await 하지 않도록 setTimeout으로 넘김 (supabase-js 권장 방식)
   sb.auth.onAuthStateChange((event, s) => {
     setTimeout(() => {
       if (s && (event === 'INITIAL_SESSION' || event === 'SIGNED_IN')) {
-        if (!(mode === 'cloud' && session && session.user.id === s.user.id)) enterCloud(s);
-        else session = s;
+        if (mode === 'cloud' && loadedFor === s.user.id) session = s;
+        else enterCloud(s);
       } else if (s && event === 'TOKEN_REFRESHED') {
-        session = s;
-      } else if (!s && mode === 'cloud') {
+        if (mode === 'cloud' && loadedFor === s.user.id) session = s;
+      } else if (!s && (mode === 'cloud' || loadingFor)) {
         leaveCloud();
       } else if (!s && restoring) {
         restoring = false; // 저장된 로그인이 만료됨
